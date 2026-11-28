@@ -1,0 +1,670 @@
+{
+  "date": "2026-11-24/25",
+  "platform": "AMD Ryzen AI Max+ 395 (Strix Halo)",
+  "cases": [
+    {
+      "id": "graph-L4-01",
+      "rep": 1,
+      "expected": "6001",
+      "set": "graph-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 18817,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 8252,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 11826,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L4-01",
+      "rep": 2,
+      "expected": "6001",
+      "set": "graph-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 12598,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 9606,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "6001",
+        "tokens": 18054,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L4-02",
+      "rep": 1,
+      "expected": "8003",
+      "set": "graph-L4",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "8006",
+        "tokens": 6505,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "8003",
+        "tokens": 6144,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "8003",
+        "tokens": 8640,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L4-02",
+      "rep": 2,
+      "expected": "8003",
+      "set": "graph-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "8003",
+        "tokens": 8556,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "8004",
+        "tokens": 9258,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "8003",
+        "tokens": 13861,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-01",
+      "rep": 1,
+      "expected": "10009",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "10009",
+        "tokens": 12992,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "10009",
+        "tokens": 15156,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "10009",
+        "tokens": 19210,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-02",
+      "rep": 1,
+      "expected": "9006",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "9006",
+        "tokens": 14857,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "9006",
+        "tokens": 8325,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "9006",
+        "tokens": 18227,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-n01",
+      "rep": 1,
+      "expected": "9014",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "9014",
+        "tokens": 14705,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "9014",
+        "tokens": 9681,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "9014",
+        "tokens": 13882,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-n02",
+      "rep": 1,
+      "expected": "8008",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "8008",
+        "tokens": 9377,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "8008",
+        "tokens": 13722,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "8008",
+        "tokens": 12152,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-n03",
+      "rep": 1,
+      "expected": "10012",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "10012",
+        "tokens": 19710,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "10012",
+        "tokens": 23681,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "10012",
+        "tokens": 13033,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "graph-L5-n04",
+      "rep": 1,
+      "expected": "10002",
+      "set": "graph-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "10002",
+        "tokens": 18167,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "10002",
+        "tokens": 10361,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "10002",
+        "tokens": 13263,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L4-01",
+      "rep": 1,
+      "expected": "932",
+      "set": "trace-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "932",
+        "tokens": 42940,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "932",
+        "tokens": 48188,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "932",
+        "tokens": 35619,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L4-02",
+      "rep": 1,
+      "expected": "776",
+      "set": "trace-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "776",
+        "tokens": 25099,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "776",
+        "tokens": 24888,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "776",
+        "tokens": 29605,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L4-n01",
+      "rep": 1,
+      "expected": "816",
+      "set": "trace-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "816",
+        "tokens": 76067,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "648",
+        "tokens": 50269,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "816",
+        "tokens": 35162,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L4-n02",
+      "rep": 1,
+      "expected": "521",
+      "set": "trace-L4",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "521",
+        "tokens": 39813,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "1257",
+        "tokens": 44009,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "521",
+        "tokens": 51109,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-01",
+      "rep": 1,
+      "expected": "452",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "650",
+        "tokens": 87312,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "452",
+        "tokens": 65908,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "452",
+        "tokens": 97358,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-01",
+      "rep": 2,
+      "expected": "452",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "718",
+        "tokens": 53829,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "316",
+        "tokens": 72354,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "452",
+        "tokens": 36952,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-02",
+      "rep": 1,
+      "expected": "546",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "830",
+        "tokens": 60627,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "546",
+        "tokens": 44305,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": false,
+        "boxed": "487",
+        "tokens": 41483,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-02",
+      "rep": 2,
+      "expected": "546",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "806",
+        "tokens": 80495,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "1000",
+        "tokens": 41427,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "546",
+        "tokens": 120852,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-n01",
+      "rep": 1,
+      "expected": "629",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "469",
+        "tokens": 119817,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "861",
+        "tokens": 94931,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "629",
+        "tokens": 68147,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-n01",
+      "rep": 2,
+      "expected": "629",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": false,
+        "boxed": "564",
+        "tokens": 55289,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "629",
+        "tokens": 81883,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": false,
+        "boxed": "787",
+        "tokens": 79928,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-n02",
+      "rep": 1,
+      "expected": "569",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "569",
+        "tokens": 70276,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": false,
+        "boxed": "604",
+        "tokens": 76927,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "569",
+        "tokens": 99785,
+        "finish": "stop"
+      }
+    },
+    {
+      "id": "trace-L5-n02",
+      "rep": 2,
+      "expected": "569",
+      "set": "trace-L5",
+      "iq4xs": {
+        "ok": true,
+        "boxed": "569",
+        "tokens": 70857,
+        "finish": "stop"
+      },
+      "q4kxl": {
+        "ok": true,
+        "boxed": "569",
+        "tokens": 77230,
+        "finish": "stop"
+      },
+      "crucible": {
+        "ok": true,
+        "boxed": "569",
+        "tokens": 46181,
+        "finish": "stop"
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "id": "graph-L4-01",
+      "set": "graph-L4",
+      "kind": "int",
+      "answer": "6001",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q and these weighted edges:\nK - O: 2\nH - J: 2\nD - M: 2\nB - J: 1\nA - F: 1\nI - L: 1\nB - G: 1\nG - H: 1\nD - K: 1\nL - M: 1\nG - N: 1\nE - L: 1\nB - P: 2\nH - P: 1\nI - O: 1\nA - C: 1\nM - O: 1\nM - P: 1\nC - J: 2\nM - Q: 8\nG - Q: 8\nN - P: 1\nC - G: 1\nK - Q: 1\nD - I: 2\nC - P: 2\nD - E: 2\nL - N: 2\nN - O: 2\nD - N: 2\nE - O: 1\nE - Q: 1\nB - L: 1\nA - H: 2\nJ - M: 2\nJ - N: 2\nI - Q: 2\n\nLet L be the length of a shortest path from A to Q and K the number of different shortest paths from A to Q. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L4-02",
+      "set": "graph-L4",
+      "kind": "int",
+      "answer": "8003",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q and these weighted edges:\nD - K: 1\nD - I: 2\nD - G: 2\nH - K: 1\nH - M: 2\nG - N: 1\nB - F: 2\nF - P: 2\nC - I: 2\nA - B: 11\nD - M: 1\nE - P: 1\nE - L: 2\nF - M: 1\nB - Q: 2\nH - J: 2\nE - K: 1\nH - I: 1\nF - L: 2\nM - N: 2\nD - O: 1\nL - Q: 2\nN - O: 1\nP - Q: 2\nC - K: 1\nJ - N: 1\nC - P: 2\nA - G: 2\nG - H: 2\nI - N: 2\nA - J: 1\nH - O: 2\nA - O: 2\nA - E: 8\nF - I: 1\nK - N: 2\n\nLet L be the length of a shortest path from A to Q and K the number of different shortest paths from A to Q. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-01",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "10009",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nC - G: 2\nH - P: 1\nB - T: 1\nA - G: 2\nJ - O: 2\nB - H: 8\nK - L: 2\nI - U: 2\nI - T: 1\nF - H: 2\nR - V: 2\nP - W: 1\nD - M: 2\nI - V: 11\nI - K: 1\nL - O: 2\nD - L: 2\nE - V: 1\nM - O: 1\nF - J: 2\nF - R: 2\nC - O: 2\nE - F: 1\nP - R: 2\nD - J: 1\nT - W: 15\nJ - S: 1\nM - S: 2\nI - O: 2\nQ - R: 1\nJ - K: 2\nN - R: 2\nQ - W: 1\nH - V: 2\nA - U: 2\nE - S: 2\nJ - N: 2\nK - U: 6\nA - T: 1\nV - W: 1\nE - P: 2\nL - S: 2\nD - I: 2\nB - K: 2\nE - N: 2\nC - T: 1\nB - O: 1\nC - K: 1\nB - G: 2\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-02",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "9006",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nG - I: 1\nJ - N: 2\nR - U: 2\nC - M: 2\nL - Q: 2\nT - V: 1\nK - U: 2\nC - N: 2\nI - K: 10\nA - W: 16\nK - Q: 1\nC - Q: 1\nI - O: 2\nC - U: 1\nE - T: 1\nN - V: 6\nQ - S: 1\nA - V: 1\nE - P: 13\nF - J: 2\nO - T: 1\nI - J: 2\nQ - R: 2\nD - T: 1\nS - U: 1\nB - D: 1\nD - F: 1\nP - Q: 2\nK - W: 2\nI - V: 1\nH - V: 1\nP - W: 1\nB - G: 2\nM - R: 2\nB - S: 2\nK - M: 2\nB - C: 1\nA - E: 1\nR - W: 2\nH - J: 2\nD - N: 2\nG - N: 1\nJ - T: 2\nB - L: 1\nE - I: 2\nD - H: 2\nA - O: 1\nF - S: 2\nL - U: 1\nF - L: 1\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-n01",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "9014",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nC - E: 1\nG - O: 2\nK - V: 1\nB - S: 1\nC - M: 2\nB - G: 1\nK - Q: 1\nU - V: 1\nE - Q: 1\nG - U: 1\nA - N: 1\nC - N: 1\nF - N: 8\nK - L: 1\nG - P: 2\nS - T: 2\nH - W: 10\nA - W: 18\nO - V: 2\nD - N: 2\nD - R: 8\nP - W: 1\nT - W: 2\nD - J: 1\nF - M: 1\nA - E: 2\nF - H: 1\nM - Q: 2\nH - L: 2\nI - R: 1\nF - O: 2\nC - J: 2\nF - U: 1\nR - U: 2\nB - F: 1\nF - K: 1\nI - W: 2\nL - O: 2\nD - H: 2\nR - T: 1\nB - L: 2\nB - V: 2\nB - R: 1\nG - I: 1\nS - U: 2\nN - Q: 1\nH - Q: 2\nA - J: 1\nJ - Q: 2\nD - M: 1\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-n02",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "8008",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nG - J: 2\nA - T: 1\nD - U: 1\nH - I: 1\nI - V: 2\nB - T: 1\nD - V: 1\nA - Q: 2\nC - S: 2\nM - S: 2\nH - W: 1\nC - R: 2\nK - O: 6\nC - E: 1\nP - W: 1\nB - C: 1\nK - W: 2\nE - N: 2\nM - O: 2\nS - T: 1\nF - G: 1\nF - H: 1\nF - K: 1\nJ - U: 2\nE - L: 2\nS - W: 12\nR - V: 2\nI - U: 1\nL - R: 2\nG - R: 2\nO - V: 2\nB - N: 1\nF - P: 1\nR - U: 2\nD - G: 1\nI - P: 1\nJ - K: 2\nC - D: 1\nA - N: 1\nA - M: 6\nG - T: 8\nG - I: 2\nL - O: 2\nD - L: 2\nE - Q: 2\nB - D: 6\nN - S: 2\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-n03",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "10012",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nI - U: 1\nC - W: 2\nA - T: 2\nA - N: 2\nD - E: 2\nB - S: 2\nP - R: 2\nI - J: 1\nG - O: 2\nF - M: 1\nE - F: 2\nD - R: 1\nO - U: 2\nE - G: 2\nB - O: 2\nG - M: 1\nE - V: 1\nD - K: 2\nG - I: 2\nJ - N: 1\nJ - S: 1\nM - U: 1\nA - P: 13\nL - P: 2\nA - E: 11\nH - K: 2\nR - U: 2\nB - I: 2\nD - I: 2\nF - U: 4\nB - N: 2\nH - O: 1\nP - Q: 2\nC - F: 2\nE - P: 1\nR - V: 2\nH - N: 1\nD - O: 1\nQ - W: 1\nF - L: 1\nA - S: 2\nL - W: 2\nI - V: 8\nF - R: 1\nH - I: 1\nJ - T: 1\nH - T: 2\nJ - O: 1\nM - P: 1\nB - T: 2\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "graph-L5-n04",
+      "set": "graph-L5",
+      "kind": "int",
+      "answer": "10002",
+      "prompt": "An undirected graph has nodes A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W and these weighted edges:\nG - J: 2\nV - W: 12\nH - K: 1\nI - L: 1\nL - V: 2\nH - V: 1\nK - P: 1\nS - W: 1\nH - R: 2\nC - J: 2\nA - Q: 2\nF - W: 2\nG - V: 2\nE - T: 2\nE - J: 2\nM - U: 2\nC - M: 5\nD - U: 1\nL - R: 2\nJ - L: 2\nG - I: 1\nD - I: 2\nS - T: 2\nF - O: 2\nE - R: 2\nE - O: 1\nF - T: 2\nB - V: 2\nB - N: 1\nM - W: 2\nD - O: 2\nC - I: 2\nE - I: 2\nL - N: 2\nD - T: 2\nH - N: 1\nS - U: 1\nC - U: 1\nG - K: 2\nA - B: 1\nG - R: 2\nM - T: 1\nA - P: 2\nO - S: 2\nR - W: 10\n\nLet L be the length of a shortest path from A to W and K the number of different shortest paths from A to W. What is 1000 * L + K?\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L4-01",
+      "set": "trace-L4",
+      "kind": "int",
+      "answer": "932",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 7, 58, 4\n    xs = [9, 17, 34, 1, 35, 19]\n    for i in range(60):\n        b = (b + a * i) % 151\n        if a % 4 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 5\n        c = (c * 5) % 151\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 151\n        a = (a * 6 + b) % 151\n        if (a ^ b) & 1:\n            a, b = b, a\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L4-02",
+      "set": "trace-L4",
+      "kind": "int",
+      "answer": "776",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 49, 35, 55\n    xs = [4, 3, 35, 11]\n    for i in range(60):\n        if (a ^ b) & 1:\n            a, b = b, a\n        a = (a * 4 + b) % 157\n        b = (b + a * i) % 157\n        c = (c * 2) % 157\n        if a % 3 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 3\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 157\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L4-n01",
+      "set": "trace-L4",
+      "kind": "int",
+      "answer": "816",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 20, 33, 15\n    xs = [25, 12, 20, 15, 1]\n    for i in range(60):\n        if a % 3 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 5\n        c = (c * 3) % 127\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 127\n        b = (b + a * i) % 127\n        if (a ^ b) & 1:\n            a, b = b, a\n        a = (a * 3 + b) % 127\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L4-n02",
+      "set": "trace-L4",
+      "kind": "int",
+      "answer": "521",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 10, 44, 36\n    xs = [40, 15, 24, 11, 24]\n    for i in range(60):\n        if (a ^ b) & 1:\n            a, b = b, a\n        b = (b + a * i) % 191\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 191\n        if a % 4 == 2:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 7\n        a = (a * 9 + b) % 191\n        c = (c * 6) % 191\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L5-01",
+      "set": "trace-L5",
+      "kind": "int",
+      "answer": "452",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 24, 34, 52\n    xs = [8, 23, 6, 6]\n    for i in range(100):\n        if (a ^ b) & 1:\n            a, b = b, a\n        c = (c * 3) % 101\n        a = (a * 6 + b) % 101\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 101\n        if a % 5 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 6\n        b = (b + a * i) % 101\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L5-02",
+      "set": "trace-L5",
+      "kind": "int",
+      "answer": "546",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 2, 2, 6\n    xs = [32, 8, 5, 0, 4]\n    for i in range(100):\n        if a % 3 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 5\n        b = (b + a * i) % 151\n        if (a ^ b) & 1:\n            a, b = b, a\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 151\n        c = (c * 7) % 151\n        a = (a * 2 + b) % 151\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L5-n01",
+      "set": "trace-L5",
+      "kind": "int",
+      "answer": "629",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 32, 60, 43\n    xs = [16, 5, 17, 38, 16, 0]\n    for i in range(100):\n        if a % 3 == 1:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 4\n        if (a ^ b) & 1:\n            a, b = b, a\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 101\n        c = (c * 6) % 101\n        a = (a * 2 + b) % 101\n        b = (b + a * i) % 101\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    },
+    {
+      "id": "trace-L5-n02",
+      "set": "trace-L5",
+      "kind": "int",
+      "answer": "569",
+      "prompt": "What does this Python function return when called as f()? Do not run code; trace it.\n\n```python\ndef f():\n    a, b, c = 44, 27, 39\n    xs = [36, 29, 36, 38]\n    for i in range(100):\n        xs[i % len(xs)] = (xs[i % len(xs)] + c) % 131\n        if (a ^ b) & 1:\n            a, b = b, a\n        if a % 5 == 0:\n            c += xs[i % len(xs)]\n        else:\n            c -= b % 3\n        b = (b + a * i) % 131\n        a = (a * 3 + b) % 131\n        c = (c * 6) % 131\n    return a + 2 * b + 3 * c + sum(xs)\n```\n\nThink it through carefully. Put only the final integer in \\boxed{}."
+    }
+  ],
+  "svg": {
+    "iq4xs": {
+      "finish": "stop",
+      "completion_tokens": 27220,
+      "wall_s": 523.9
+    },
+    "q4kxl": {
+      "finish": "stop",
+      "completion_tokens": 25864,
+      "wall_s": 554.2
+    },
+    "crucible": {
+      "finish": "stop",
+      "completion_tokens": 38744,
+      "wall_s": 584.2
+    }
+  },
+  "scores": {
+    "iq4xs": 15,
+    "q4kxl": 15,
+    "crucible": 20
+  }
+}

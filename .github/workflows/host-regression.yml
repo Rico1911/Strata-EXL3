@@ -1,0 +1,26 @@
+name: Host regression
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: host-regression-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Targeted CPU mocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for t in tools/test_exl3_dense_upload.py tools/test_exl3_mtp_scratch_alloc.py tools/test_exl3_mtp_ring_next.py tools/test_exl3_cuda_dense_owner.py tools/test_exl3_cuda_pf_failure.py tools/test_exl3_verify_handles.py tools/test_stage_lend_cap.py; do
+            python3 "$t" --cxx clang++
+          done
