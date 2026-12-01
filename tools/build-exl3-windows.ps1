@@ -37,7 +37,7 @@ if ($Backend -eq 'hip') {
     $sdkUnix = $sdk.Replace('\','/')
     $flags += @('-DSTRATA_ENABLE_HIP=ON','-DSTRATA_ENABLE_CUDA=OFF',
         "-DCMAKE_C_COMPILER=$cc","-DCMAKE_CXX_COMPILER=$clang","-DCMAKE_HIP_COMPILER=$clang",
-        "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$sdk","-DCMAKE_PREFIX_PATH=$sdk",
+        "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$sdkUnix","-DCMAKE_PREFIX_PATH=$sdkUnix",
         "-DCMAKE_HIP_FLAGS=--rocm-path=$sdkUnix --rocm-device-lib-path=$sdkUnix/lib/llvm/amdgcn/bitcode",
         '-DCMAKE_HIP_ARCHITECTURES=gfx1201','-DHIP_PLATFORM=amd',
         '-DSTRATA_AMD_COMMUNITY_TUNING=ON','-DSTRATA_HIP_GFX906=OFF')
