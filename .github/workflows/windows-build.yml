@@ -29,7 +29,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[devel,libraries,device-gfx1201]==10.2.0"
           if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK install failed' }
-          $sdk = python -c "import _rocm_sdk_devel, pathlib; print(pathlib.Path(_rocm_sdk_devel.__file__).parent)"
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK initialization failed' }
+          $sdk = (rocm-sdk path --root | Select-Object -Last 1).Trim()
           if ($LASTEXITCODE -ne 0 -or !(Test-Path "$sdk/lib/llvm/bin/clang++.exe")) { throw 'ROCm SDK layout unavailable' }
           "EXL3_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
       - name: Install pinned NVIDIA SDK (compile only)
@@ -37,13 +39,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $url = 'https://developer.download.nvidia.com/compute/cuda/13.2.0/network_installers/cuda_13.2.0_windows_network.exe'
-          $file = Join-Path $env:RUNNER_TEMP 'cuda-13.2-network.exe'
-          Invoke-WebRequest $url -OutFile $file
-          if ((Get-FileHash $file -Algorithm MD5).Hash.ToLowerInvariant() -ne '06fc510fb6db0c7f912b4a3bbb30c4e0') { throw 'NVIDIA published checksum mismatch' }
+          $url = 'https://developer.download.nvidia.com/compute/cuda/13.2.0/local_installers/cuda_13.2.0_windows.exe'
+          $file = Join-Path $env:RUNNER_TEMP 'cuda-13.2-offline.exe'
+          curl.exe --fail --location --retry 3 --output $file $url
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA toolkit download failed' }
+          if ((Get-FileHash $file -Algorithm MD5).Hash.ToLowerInvariant() -ne '58b553e346d97155d5f7476be08bed41') { throw 'NVIDIA published checksum mismatch' }
           $sig = Get-AuthenticodeSignature $file
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw 'NVIDIA signature verification failed' }
-          $installer = Start-Process -FilePath $file -ArgumentList '-s nvcc_13.2 cudart_13.2 cccl_13.2 cublas_13.2 cublas_dev_13.2' -Wait -PassThru
+          $installer = Start-Process -FilePath $file -ArgumentList '-s nvcc_13.2 cudart_13.2 cublas_13.2 cublas_dev_13.2' -Wait -PassThru
           if ($installer.ExitCode -ne 0) { throw "CUDA installer exit $($installer.ExitCode)" }
           $sdk = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit/CUDA/v13.2'
           if (!(Test-Path "$sdk/bin/nvcc.exe")) { throw 'CUDA toolkit unavailable' }
