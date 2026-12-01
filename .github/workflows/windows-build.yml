@@ -2,9 +2,7 @@ name: Windows native compile candidates
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - '.github/workflows/windows-build.yml'
-      - 'tools/build-exl3-windows.ps1'
+    branches: [main]
 permissions:
   contents: read
 concurrency:
