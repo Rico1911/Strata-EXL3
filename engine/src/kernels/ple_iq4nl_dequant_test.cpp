@@ -23,22 +23,58 @@
 namespace {
 using namespace strata::kernels;
 
-int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
-    float* dout = nullptr;
-    uint8_t* draw = nullptr;
-    if (cudaMalloc((void**) &dout, (size_t) rows * PLE_HEAD_DIM * 4) != cudaSuccess ||
-        cudaMalloc((void**) &draw, raw.size()) != cudaSuccess ||
-        cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-        std::printf("CUDA setup failed for %s\n", what);
+/// EVERY CUDA CALL IS CHECKED, on the project's existing convention (`ck` in ple_parity.cpp): the API reports
+/// failure through its return value, and a discarded one lets the test pass on data the device never wrote -
+/// a failed D2H copy leaves the zero-initialized `got` in place, and the out-of-table row (+0.0f) then compares
+/// equal with no device data at all.  Returns 1 instead of exiting so the three cases still report independently.
+int ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        // Consume the API's sticky copy of this error.  cudaGetLastError() reports the last error ANY call set,
+        // so leaving it set would make the next check - the launch - blame itself for this one, and would even
+        // fail the next case that runs cleanly.
+        (void) cudaGetLastError();
+        std::printf("  *** CUDA error in %s: %s\n", what, cudaGetErrorString(e));
         return 1;
     }
-    cudaMemset(dout, 0xff, (size_t) rows * PLE_HEAD_DIM * 4);
-    ple_iq4nl_dequant(draw, rows, dout, nullptr);
-    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
+    return 0;
+}
+
+/// Both device buffers are released on EVERY return: an error path that leaks is the same defect at a smaller
+/// scale.  The destructor's frees are best-effort on a run that has already failed; the normal path frees
+/// explicitly through ck() first, so a failing cudaFree is reported rather than swallowed, and then nulls the
+/// pointer - which this destructor reads as "already released".
+struct DeviceBuffers {
+    float* dout = nullptr;
+    uint8_t* draw = nullptr;
+    ~DeviceBuffers() {
+        if (dout) (void) cudaFree(dout);
+        if (draw) (void) cudaFree(draw);
+    }
+};
+
+int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
+    DeviceBuffers buf;
+    const size_t out_bytes = (size_t) rows * PLE_HEAD_DIM * 4;
+    int bad = 0;
+    float* dout = nullptr;
+    uint8_t* draw = nullptr;
+    bad += ck(cudaMalloc((void**) &dout, out_bytes), "cudaMalloc (dequant output)");
+    if (!bad) {
+        buf.dout = dout;   // owned from here on: every return below releases it
+        bad += ck(cudaMalloc((void**) &draw, raw.size()), "cudaMalloc (raw rows)");
+        if (!bad) buf.draw = draw;
+    }
+    if (!bad) bad += ck(cudaMemcpy(buf.draw, raw.data(), raw.size(), cudaMemcpyHostToDevice), "cudaMemcpy H2D");
+    if (bad) { std::printf("CUDA setup failed for %s\n", what); return 1; }
+    bad += ck(cudaMemset(buf.dout, 0xff, out_bytes), "cudaMemset canary");
+    ple_iq4nl_dequant(buf.draw, rows, buf.dout, nullptr);
+    // the launch is void in the API, so a kernel that never ran is only visible in the last error
+    bad += ck(cudaGetLastError(), "ple_iq4nl_dequant launch");
+    bad += ck(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    if (bad) return 1;   // do not read a buffer the device never wrote
     std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
-    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
-    cudaFree(dout);
-    cudaFree(draw);
+    bad += ck(cudaMemcpy(got.data(), buf.dout, got.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
+    if (bad) return 1;   // `got` holds no device data: comparing it would be the false pass this checks for
     for (int64_t r = 0; r < rows; ++r) iq4nl_dequant_row(raw.data() + (size_t) r * PLE_ROW_BYTES, want.data() + (size_t) r * PLE_HEAD_DIM);
     long long diff = 0, first = -1;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -50,7 +86,11 @@ int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
     }
     std::printf("  %-52s %lld rows: %s\n", what, (long long) rows, diff ? "*** DIFFERS ***" : "bitwise equal");
     if (diff) std::printf("      %lld values differ, first at %lld\n", diff, first);
-    return diff ? 1 : 0;
+    bad += ck(cudaFree(buf.dout), "cudaFree (dequant output)");
+    buf.dout = nullptr;   // released (or reported): the destructor must not try again
+    bad += ck(cudaFree(buf.draw), "cudaFree (raw rows)");
+    buf.draw = nullptr;
+    return (diff || bad) ? 1 : 0;
 }
 }  // namespace
 

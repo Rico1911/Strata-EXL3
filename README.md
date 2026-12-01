@@ -1,6 +1,6 @@
-# Strata-EXL3
+# Strata-EXL3-Windows
 
-**Experimental community port · source preview · Windows first**
+**Native Windows research port · experimental alpha · AMD HIP + NVIDIA CUDA**
 
 An independent research fork of [Strata](https://github.com/Niko1221/Strata), bringing native EXL3 inference to discrete consumer GPUs on Windows, including AMD RDNA4 (gfx1201) and mixed AMD/NVIDIA systems. Not an official Strata or ExLlamaV3 release.
 
@@ -27,11 +27,12 @@ A separate creative SVG task asked for a capybara balancing on a unicycle while 
 - Preserve EXL3 checkpoint semantics, including NG6/PLE, sparse MTP and quality.
 - Native HIP/ROCm and CUDA kernels, with bounded host/device memory.
 - Mixed discrete-GPU execution; initially 2× Radeon AI PRO R9700 (32 GiB each) plus an RTX 3080 Ti (12 GiB).
-- Target eight concurrent 262,144-token context slots with reliable memory guards and useful throughput.
+- Target six concurrent slots (C6), seven after validation, with 262,144 configured context per slot; actual occupied context is tested separately.
+- Maximize useful local computation on all three GPUs in prefill and decode. Expert residency is a means, not the goal; minimize host/PCIe transfers of expert weights.
 - Measure decode, prefill, peak RAM/VRAM, PCIe traffic, concurrency and correctness separately.
 - Prefer small verified improvements, independent code review, and before/after measurements.
 
-The targets are **not** claims that all configurations already work. Windows 8-slot/long-context model-quality acceptance and full MTP parity remain open. This source preview is not a production installer or a supported binary release.
+The targets are **not** claims that all configurations already work. Full Windows C6/long-context model-quality acceptance and full MTP parity remain open. Three-owner native HIP/CUDA EP is a separate lab prototype: all 24,576 expert pairs have unique owners, with approximately +9% matched C1 decode in two paired tests and token parity; prefill remains slower and C6 EP is not yet implemented. Those mixed-GPU results are **not shipped in the basis source alpha**. This source preview is not a production installer or a supported binary release. See [CHANGELOG](CHANGELOG.md), [building](BUILDING-EXL3.md) and [release process](RELEASING.md).
 
 ## Where we started / references
 

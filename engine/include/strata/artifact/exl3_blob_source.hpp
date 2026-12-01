@@ -70,7 +70,8 @@ public:
     }
 
     /// The mmap pointer path (zero-copy assemble) for comparison / the mapped tier: copies from the
-    /// accessor's mapped planes.  Same canonical layout, same bytes as copy_blob.
+    /// accessor's mapped planes.  Same canonical layout, same bytes as copy_blob; fails closed when a
+    /// mapped tensor's geometry does not match this reader's descriptor.
     bool copy_blob_mapped(int layer, int expert, uint8_t* dst) const {
         const char* rn[3] = {"gate_proj", "up_proj", "down_proj"};
         const strata::core::Exl3RoleDesc* rd[3] = {&desc_.gate, &desc_.up, &desc_.down};
@@ -79,6 +80,16 @@ public:
                                      ".mlp.experts." + std::to_string(expert) + "." + rn[r];
             Exl3Linear L;
             try { L = model_.linear(base); } catch (...) { return false; }
+            // The copy lengths come from desc_, not from the tensor, so a tensor that disagrees with
+            // the canonical layout must be refused here: memcpy would otherwise truncate a plane or
+            // copy the neighbouring tensor's bytes and still report success.  copy_blob gets the same
+            // rejection from pread's nb != bytes; this is the mapped path's equivalent.  (The data
+            // pointers are never null for a tensor linear() accepted; the check states the contract.)
+            if (!L.trellis || !L.suh || !L.svh ||
+                L.ki != rd[r]->ki || L.nj != rd[r]->nj ||
+                L.bits != rd[r]->bits || L.frac != rd[r]->frac) {
+                return false;
+            }
             std::memcpy(dst + rd[r]->trellis_off, L.trellis, rd[r]->trellis_bytes());
             std::memcpy(dst + rd[r]->suh_off, L.suh, rd[r]->suh_bytes());
             std::memcpy(dst + rd[r]->svh_off, L.svh, rd[r]->svh_bytes());
