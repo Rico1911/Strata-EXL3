@@ -14,6 +14,12 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define STRATA_EXL3_X86 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define STRATA_EXL3_AVX2_FN   // (MSVC emits the AVX2/FMA/F16C intrinsics without a target attribute; the CUDA build's host compiler)
+#else
+#define STRATA_EXL3_AVX2_FN __attribute__((target("avx2,fma,f16c")))
+#endif
 #endif
 
 namespace strata::kernels::cpu {
@@ -174,7 +180,15 @@ void fused_gemv(const uint16_t* trellis, int ki, int nj, int K, const float* lut
 bool cpu_avx2() {
     static const bool on = [] {
         if (const char* e = std::getenv("STRATA_EXL3_CPU_AVX2"); e != nullptr && *e == '0') return false;
+#if defined(_MSC_VER) && !defined(__clang__)
+        int r1[4] = {}, r7[4] = {};
+        __cpuid(r1, 1);
+        __cpuidex(r7, 7, 0);
+        const bool fma = (r1[2] >> 12) & 1, f16c = (r1[2] >> 29) & 1, osx = (r1[2] >> 27) & 1, avx2 = (r7[1] >> 5) & 1;
+        return osx && (_xgetbv(0) & 6) == 6 && avx2 && fma && f16c;
+#else
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+#endif
     }();
     return on;
 }
@@ -186,7 +200,7 @@ bool cpu_avx2() {
 // M rows (M <= 4) over one decode: each row's sums in exactly the single-row order (two accumulators by tk parity,
 // the same lane reduction), so a row's result does not depend on which rows share its expert
 template <int M>
-__attribute__((target("avx2,fma,f16c")))
+STRATA_EXL3_AVX2_FN
 void gemv_k4_mul1_avx2_m(const uint16_t* trellis, int ki, int nj, const float* const* xh, float* const* z, int tn0, int tn1) {
     thread_local std::vector<float> xpv;   // [row][tk][q = j%4][8]: x rows r0+{0,1,8,9} twice
     xpv.resize((size_t) M * ki * 32);
