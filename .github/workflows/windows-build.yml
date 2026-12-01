@@ -44,10 +44,11 @@ jobs:
           if ((Get-FileHash $file -Algorithm MD5).Hash.ToLowerInvariant() -ne '58b553e346d97155d5f7476be08bed41') { throw 'NVIDIA published checksum mismatch' }
           $sig = Get-AuthenticodeSignature $file
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw 'NVIDIA signature verification failed' }
-          $installer = Start-Process -FilePath $file -ArgumentList '-s nvcc_13.2 crt_13.2 cudart_13.2 cublas_13.2 cublas_dev_13.2' -Wait -PassThru
+          $installer = Start-Process -FilePath $file -ArgumentList '-s nvcc_13.2 crt_13.2 nvvm_13.2 cudart_13.2 cublas_13.2 cublas_dev_13.2' -Wait -PassThru
           if ($installer.ExitCode -ne 0) { throw "CUDA installer exit $($installer.ExitCode)" }
           $sdk = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit/CUDA/v13.2'
           if (!(Test-Path "$sdk/bin/nvcc.exe")) { throw 'CUDA toolkit unavailable' }
+          if (!(Get-ChildItem "$sdk/nvvm" -Recurse -Filter cicc.exe -File -ErrorAction SilentlyContinue)) { throw "CUDA NVVM device compiler unavailable" }
           if (!(Test-Path "$sdk/include/crt/host_config.h")) { throw 'CUDA CRT headers unavailable' }
           "EXL3_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
       - name: Build native engine
