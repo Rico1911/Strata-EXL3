@@ -145,19 +145,87 @@ struct alignas(32) PfShared {
     __half bt[8][256];
 };
 
+// one K pass for both roles: gate and up share the chunk loop and its two barriers; each role keeps its own
+// accumulator set and its decoded B tile is produced in the same order as the production loop (decode -> sync ->
+// load bf -> mma, per role, same chunk and kk order).
+__device__ __forceinline__ void pf_kloop_gu2(const uint16_t* tg, const uint16_t* tu, int ki, int nj, int tn,
+                                             const uint16_t* arow_g, const uint16_t* arow_u, size_t astride,
+                                             int r0, int nrow, __half* astage_g, __half* astage_u, __half* bt,
+                                             wmma::fragment<wmma::accumulator, 16, 16, 16, float> (&accg)[4],
+                                             wmma::fragment<wmma::accumulator, 16, 16, 16, float> (&accu)[4]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int mb = 0; mb < 4; ++mb) { wmma::fill_fragment(accg[mb], 0.0f); wmma::fill_fragment(accu[mb], 0.0f); }
+    const int t = threadIdx.x, lrow = t >> 2, seg = t & 3;
+    const bool live = lrow < nrow;
+    const uint16_t* gsg = arow_g + (size_t) (r0 + (live ? lrow : 0)) * astride + seg * 32;
+    const uint16_t* gsu = arow_u + (size_t) (r0 + (live ? lrow : 0)) * astride + seg * 32;
+    const int nmb = (nrow + 15) >> 4;
+    for (int c = 0; c < ki / 8; ++c) {
+        uint4 preg[4], preu[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            preg[i] = live ? *(const uint4*) (gsg + c * 128 + i * 8) : make_uint4(0, 0, 0, 0);
+            preu[i] = live ? *(const uint4*) (gsu + c * 128 + i * 8) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();   // the previous chunk's reads are done
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            *(uint4*) (astage_g + lrow * kPfApitch + seg * 32 + i * 8) = preg[i];
+            *(uint4*) (astage_u + lrow * kPfApitch + seg * 32 + i * 8) = preu[i];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int kk = 0; kk < 8; ++kk) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bf;
+            decode_tile_k4(tg, nj, c * 8 + kk, tn, lane, bt);
+            __syncwarp();
+            wmma::load_matrix_sync(bf, bt, 16);
+#pragma unroll
+            for (int mb = 0; mb < 4; ++mb) {
+                if (mb >= nmb) break;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> af;
+                wmma::load_matrix_sync(af, astage_g + (mb * 16) * kPfApitch + kk * 16, kPfApitch);
+                wmma::mma_sync(accg[mb], af, bf, accg[mb]);
+            }
+            __syncwarp();
+            decode_tile_k4(tu, nj, c * 8 + kk, tn, lane, bt);
+            __syncwarp();
+            wmma::load_matrix_sync(bf, bt, 16);
+#pragma unroll
+            for (int mb = 0; mb < 4; ++mb) {
+                if (mb >= nmb) break;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> af;
+                wmma::load_matrix_sync(af, astage_u + (mb * 16) * kPfApitch + kk * 16, kPfApitch);
+                wmma::mma_sync(accu[mb], af, bf, accu[mb]);
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();   // the stage is free (the caller reuses the shared memory)
+}
+
+constexpr int kPfSmem2 = 2 * 64 * kPfApitch * 2;   // 34816 B: both roles' A stage
+struct alignas(32) PfShared2 {
+    union { struct { __half ag[64 * kPfApitch]; __half au[64 * kPfApitch]; } s; __half astage[64 * kPfApitch * 2]; float zs[64][128]; } u;
+    __half bt[8][256];
+};
+
 __global__ void __launch_bounds__(256) pf_gu(PfArgs a, const uint16_t* xr, uint16_t* hr) {
-    __shared__ PfShared sm;
+    __shared__ PfShared2 sm;
     int g, r0, nrow;
     pf_block(a, blockIdx.y + a.rb_base, g, r0, nrow);
     const int cb = blockIdx.x, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int H = a.H, FF = a.FF, ki = H / 16, nj = FF / 16, tn = cb * 8 + wave;
     const uint8_t* blob = a.cache + (uint64_t) a.g_slot[g] * a.stride;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> accg[4], accu[4];
     float sgr[8][4];
-    // gate
-    pf_kloop((const uint16_t*) (blob + a.tr[0]), ki, nj, tn, xr, (size_t) 2 * H, r0 - a.scratch_row0, nrow, sm.u.astage, sm.bt[wave], acc);
+    // gate + up in one K pass (same chunk order, same per-role decode/mma order)
+    pf_kloop_gu2((const uint16_t*) (blob + a.tr[0]), (const uint16_t*) (blob + a.tr[1]), ki, nj, tn,
+                 xr, xr + H, (size_t) 2 * H, r0 - a.scratch_row0, nrow, sm.u.s.ag, sm.u.s.au, sm.bt[wave], accg, accu);
+    // epilogue exactly as the production kernel: gate zs -> silu into registers -> up zs -> combine
 #pragma unroll
-    for (int mb = 0; mb < 4; ++mb) wmma::store_matrix_sync(&sm.u.zs[mb * 16][wave * 16], acc[mb], 128, wmma::mem_row_major);
+    for (int mb = 0; mb < 4; ++mb) wmma::store_matrix_sync(&sm.u.zs[mb * 16][wave * 16], accg[mb], 128, wmma::mem_row_major);
     __syncthreads();
     const uint16_t* svg = (const uint16_t*) (blob + a.sv[0]) + cb * 128;
 #pragma unroll
@@ -172,10 +240,8 @@ __global__ void __launch_bounds__(256) pf_gu(PfArgs a, const uint16_t* xr, uint1
         for (int q = 0; q < 4; ++q) { const float x = gv[q] * h16(svg[lane + 32 * q]); sgr[k][q] = x / (1.0f + expf(-x)); }
     }
     __syncthreads();
-    // up
-    pf_kloop((const uint16_t*) (blob + a.tr[1]), ki, nj, tn, xr + H, (size_t) 2 * H, r0 - a.scratch_row0, nrow, sm.u.astage, sm.bt[wave], acc);
 #pragma unroll
-    for (int mb = 0; mb < 4; ++mb) wmma::store_matrix_sync(&sm.u.zs[mb * 16][wave * 16], acc[mb], 128, wmma::mem_row_major);
+    for (int mb = 0; mb < 4; ++mb) wmma::store_matrix_sync(&sm.u.zs[mb * 16][wave * 16], accu[mb], 128, wmma::mem_row_major);
     __syncthreads();
     const uint16_t* svu = (const uint16_t*) (blob + a.sv[1]) + cb * 128;
     const uint16_t* sud = (const uint16_t*) (blob + a.su[2]) + cb * 128;

@@ -4,7 +4,10 @@
 // or unknown formats; no dummy tensors.  EXL3-PORT-GUIDE.md §4 P1.
 //
 // Build standalone: tools/build_exl3_manifest.cmd.  Run: exl3_manifest.exe <model-dir> [out.txt]
+#include "strata/artifact/exl3_dense_probe.hpp"
+#include "strata/artifact/exl3_manifest_check.hpp"
 #include "strata/artifact/exl3_model.hpp"
+#include "strata/artifact/exl3_ngram_probe.hpp"
 #include "strata/core/exl3_format.hpp"
 
 #include <cstdio>
@@ -80,82 +83,41 @@ int main(int argc, char** argv) {
                 (unsigned long long)desc.up.bytes(),
                 (unsigned long long)desc.down.bytes());
 
-    // Validate EVERY layer's expert 0 (and a spread of experts) against the descriptor: dims, rate,
-    // codebook, and the actual plane byte counts.  Fail closed on any mismatch / missing tensor.
-    const int probe_experts[] = {0, 1, 255, 511};
-    long long checked = 0;
-    uint64_t total_routed = 0;
-    for (int l = 0; l < L; ++l) {
-        for (int e : probe_experts) {
-            const std::string pre = "model.language_model.layers." + std::to_string(l) +
-                                    ".mlp.experts." + std::to_string(e) + ".";
-            const Exl3RoleDesc* roles[3] = {&desc.gate, &desc.up, &desc.down};
-            const char* rn[3] = {"gate_proj", "up_proj", "down_proj"};
-            for (int r = 0; r < 3; ++r) {
-                const std::string base = pre + rn[r];
-                Exl3Linear lin;
-                try { lin = model.linear(base); }
-                catch (const std::exception& ex) {
-                    std::printf("FAIL layer %d expert %d %s: %s\n", l, e, rn[r], ex.what());
-                    return 1;
-                }
-                const Exl3RoleDesc& want = *roles[r];
-                if (lin.in() != want.in() || lin.out() != want.out() ||
-                    lin.bits != want.bits || lin.frac != want.frac || lin.cb != want.cb) {
-                    std::printf("FAIL %s: got in=%d out=%d K=%d.%d cb=%d, want in=%d out=%d K=%d cb=%d\n",
-                                base.c_str(), lin.in(), lin.out(), lin.bits, lin.frac, lin.cb,
-                                want.in(), want.out(), want.bits, want.cb);
-                    return 1;
-                }
-                // byte-count bounds against the actual stored planes
-                const StTensor* tr = model.meta(base + ".trellis");
-                const StTensor* su = model.meta(base + ".suh");
-                const StTensor* sv = model.meta(base + ".svh");
-                if (!tr || !su || !sv) return fail("missing plane tensor");
-                if (tr->nbytes() != want.trellis_bytes() || su->nbytes() != want.suh_bytes() ||
-                    sv->nbytes() != want.svh_bytes()) {
-                    std::printf("FAIL %s: plane bytes mismatch\n", base.c_str());
-                    return 1;
-                }
-                ++checked;
-            }
-        }
-        total_routed += (uint64_t)NE * desc.blob_bytes;
+    // Validate EVERY routed expert of EVERY layer against the descriptor: dims, rate, codebook, and
+    // the actual plane byte counts.  Fail closed on any mismatch / missing tensor.  A sample (the
+    // former {0,1,255,511} probe set) could not certify the single uniform routed_blob layout this
+    // program then declares for all NE experts: R01-6d19e79082e244dc#1.
+    Exl3InventoryAudit audit;
+    if (!exl3_audit_routed_inventory(model, (int)L, (int)NE, desc, audit)) {
+        std::printf("FAIL %s\n", audit.error.c_str());
+        return 1;
     }
-    std::printf("validated %lld role tensors across %lld layers; routed total = %llu B (%.2f GiB)\n",
-                checked, L, (unsigned long long)total_routed, (double)total_routed / 1073741824.0);
+    const long long checked = audit.checked;
+    const uint64_t total_routed = (uint64_t)NE * desc.blob_bytes * (uint64_t)L;
+    std::printf("validated %lld/%lld role tensors across %lld layers; routed total = %llu B (%.2f GiB)\n",
+                checked, audit.expected, L, (unsigned long long)total_routed,
+                (double)total_routed / 1073741824.0);
 
-    // Dense / shared / head / indexer inventory (6-bit except indexer 4-bit), MTP, NG6 presence.
-    auto probe_dense = [&](const std::string& base, int expect_bits) {
-        if (!model.has(base)) { std::printf("  dense MISSING %s\n", base.c_str()); return false; }
-        Exl3Linear lin = model.linear(base);
-        std::printf("  dense %-58s in=%5d out=%6d K=%d cb=%d %s\n", base.c_str(),
-                    lin.in(), lin.out(), lin.bits, lin.cb, lin.bits == expect_bits ? "" : "(rate!)");
-        return true;
-    };
-    std::printf("dense probes:\n");
-    probe_dense("model.language_model.layers.0.linear_attn.in_proj_qkv", 6);
-    probe_dense("model.language_model.layers.0.linear_attn.out_proj", 6);
-    probe_dense("model.language_model.layers.3.self_attn.q_proj", 6);
-    probe_dense("model.language_model.layers.3.self_attn.indexer.index_qk_proj", 4);
-    probe_dense("model.language_model.layers.0.mlp.shared_expert.gate_proj", 6);
-    probe_dense("lm_head", 6);
-    probe_dense("mtp.layers.0.mlp.experts.0.gate_proj", 4);
-    probe_dense("mtp.fc_hidden", 5);
+    // Dense / shared / head / indexer / MTP inventory: every one of the eight probes is REQUIRED at
+    // its declared rate.  A missing tensor, a tensor the accessor refuses, or a different (bits,
+    // frac) fails the manifest BEFORE the NG6 probe and before any manifest byte is written.
+    // R01-5aa5e80da337e9fa#1 (canonical R01-fc7c3d3cb149c4e1#1): the probe results used to be
+    // discarded, so a deficient pack still printed "EXL3 manifest: PASS".
+    std::string dense_err;
+    if (!exl3_probe_dense_required(model, dense_err))
+        return fail("dense/MTP probe failed");
 
-    // NG6 standalone file header (not in the index).
-    {
-        const std::string ng = dir + "/ngram_embedding.safetensors";
-        std::ifstream in(ng, std::ios::binary);
-        if (!in) { std::printf("NG6: MISSING ngram_embedding.safetensors\n"); }
-        else {
-            uint64_t n = 0; in.read((char*)&n, 8);
-            std::string hdr(n, '\0'); in.read(&hdr[0], n);
-            const bool k6 = hdr.find("\"K\": \"6\"") != std::string::npos || hdr.find("\"K\":\"6\"") != std::string::npos;
-            std::printf("NG6: ngram_embedding.safetensors header=%llu B, K6=%s\n",
-                        (unsigned long long)n, k6 ? "yes" : "NO");
-        }
+    // NG6 standalone file header (not in the index).  Required: the engine's PleTable::open_exl3 refuses
+    // a pack whose K6 table is missing or malformed, so the manifest must not certify one.  The probe
+    // bounds the header length before any allocation and derives K from the trellis width (R01-...-#3).
+    const Exl3NgramProbe ng6 = exl3_probe_ng6_table(dir + "/ngram_embedding.safetensors");
+    if (!ng6.ok) {
+        std::printf("NG6: %s\n", ng6.error.c_str());
+        return fail("NG6 n-gram table is missing or is not the required K6 EXL3 table");
     }
+    std::printf("NG6: ngram_embedding.safetensors header=%llu B, K6=yes (rows=%llu, heads=%d, shards=%d)\n",
+                (unsigned long long)ng6.header_bytes, (unsigned long long)ng6.rows,
+                kExl3NgramHeads, ng6.shards);
 
     // Emit the manifest the engine consumes: version, geometry, uniform routed blob layout.
     std::ofstream o(out);

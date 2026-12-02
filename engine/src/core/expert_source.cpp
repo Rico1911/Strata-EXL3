@@ -5400,14 +5400,14 @@ struct Exl3CudaTier {
     sce_pf_times_fn pf_times = nullptr;
     double (*pf_worker_ms)(void*, int) = nullptr;
     Exl3CudaPf pf[2];
-    std::atomic<uint64_t> entries{0}, windows{0}, busy{0}, small{0}, rows_sent{0}, wait_us{0}, submit_us{0};
+    std::atomic<uint64_t> entries{0}, windows{0}, busy{0}, small_fb{0}, rows_sent{0}, wait_us{0}, submit_us{0};
     ~Exl3CudaTier() {
         if (handle && close_fn) close_fn(handle);
         if (entries.load()) std::fprintf(stderr, "strata EXL3 CUDA tier: computed %llu entries in %llu windows, busy fallbacks %llu\n",
           (unsigned long long)entries.load(), (unsigned long long)windows.load(), (unsigned long long)busy.load());
-        if (windows.load() || small.load()) std::fprintf(stderr,
+        if (windows.load() || small_fb.load()) std::fprintf(stderr,
             "strata EXL3 CUDA tier profile: small fallbacks %llu; activation rows %llu; submit %.3f ms; residual wait %.3f ms\n",
-            (unsigned long long)small.load(),(unsigned long long)rows_sent.load(),submit_us.load()/1000.,wait_us.load()/1000.);
+            (unsigned long long)small_fb.load(),(unsigned long long)rows_sent.load(),submit_us.load()/1000.,wait_us.load()/1000.);
 #if defined(_WIN32)
         if (dll) FreeLibrary(dll);
 #endif
@@ -5439,7 +5439,7 @@ struct Exl3CudaWork {
         }
         if(dst.empty())return true;
         static const int min_entries=[](){const char* v=std::getenv("STRATA_EXL3_CUDA_MIN_ENTRIES");return v?std::max(1,std::min(128,std::atoi(v))):1;}();
-        if(dst.size()<(size_t)min_entries){++tier.small;dst.clear();return true;}
+        if(dst.size()<(size_t)min_entries){++tier.small_fb;dst.clear();return true;}
         lock=std::unique_lock<std::mutex>(tier.mu,std::try_to_lock);
         if(!lock.owns_lock()){++tier.busy;dst.clear();return true;}
         auto t0=std::chrono::steady_clock::now();

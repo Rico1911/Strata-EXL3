@@ -1,0 +1,72 @@
+name: Windows native compile candidates
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: windows-compile-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [hip, cuda]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install pinned AMD SDK (compile only)
+        if: matrix.backend == 'hip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[devel,libraries,device-gfx1201]==10.2.0"
+          if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK install failed' }
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw 'ROCm SDK initialization failed' }
+          $sdk = (rocm-sdk path --root | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "$sdk/lib/llvm/bin/clang++.exe")) { throw 'ROCm SDK layout unavailable' }
+          "EXL3_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+      - name: Install pinned NVIDIA SDK (compile only)
+        if: matrix.backend == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/13.2.0/local_installers/cuda_13.2.0_windows.exe'
+          $file = Join-Path $env:RUNNER_TEMP 'cuda-13.2-offline.exe'
+          curl.exe --fail --location --retry 3 --output $file $url
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA toolkit download failed' }
+          if ((Get-FileHash $file -Algorithm MD5).Hash.ToLowerInvariant() -ne '58b553e346d97155d5f7476be08bed41') { throw 'NVIDIA published checksum mismatch' }
+          $sig = Get-AuthenticodeSignature $file
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw 'NVIDIA signature verification failed' }
+          $installer = Start-Process -FilePath $file -ArgumentList '-s nvcc_13.2 crt_13.2 nvvm_13.2 cudart_13.2 cublas_13.2 cublas_dev_13.2' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "CUDA installer exit $($installer.ExitCode)" }
+          $sdk = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit/CUDA/v13.2'
+          if (!(Test-Path "$sdk/bin/nvcc.exe")) { throw 'CUDA toolkit unavailable' }
+          if (!(Get-ChildItem "$sdk/nvvm" -Recurse -Filter cicc.exe -File -ErrorAction SilentlyContinue)) { throw "CUDA NVVM device compiler unavailable" }
+          if (!(Test-Path "$sdk/include/crt/host_config.h")) { throw 'CUDA CRT headers unavailable' }
+          "EXL3_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+      - name: Build native engine
+        shell: pwsh
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          ./tools/build-exl3-windows.ps1 -Backend $env:BACKEND -SdkRoot $env:EXL3_SDK_ROOT -BuildDir "$env:RUNNER_TEMP/exl3-build" -Jobs 2
+          $out = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/candidate"
+          Copy-Item "$env:RUNNER_TEMP/exl3-build/strata.exe" $out.FullName
+          Copy-Item LICENSE,CHANGELOG.md $out.FullName
+          Copy-Item licenses $out.FullName -Recurse
+          $hash = (Get-FileHash "$($out.FullName)/strata.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  strata.exe" | Set-Content "$($out.FullName)/SHA256SUMS.txt"
+          "Commit: $env:GITHUB_SHA; backend: $env:BACKEND; compile-only; requires compatible vendor SDK/runtime; no hardware certification or installer." | Set-Content "$($out.FullName)/BUILD.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-${{ matrix.backend }}-compile-only-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7

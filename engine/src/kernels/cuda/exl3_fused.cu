@@ -21,6 +21,7 @@
 #include "strata/hip_compat/cuda_runtime.h"
 #else
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #endif
 #include <algorithm>
 #include <cstdint>
@@ -39,8 +40,25 @@ namespace {
 constexpr int kWaves = 8;            // waves per GEMV block (split-K inside the block)
 constexpr int kThreads = kWaves * 32;
 
+// fp16 helpers: the HIP arm is the clang _Float16 arithmetic this file has always used (the text is unchanged, so the
+// HIP build compiles the same code); the CUDA arm reaches the same round-to-nearest-even fp16 values through
+// <cuda_fp16.h> (nvcc has neither _Float16 nor the AMDGCN builtins).
+#if defined(STRATA_USE_HIP)
 __device__ __forceinline__ float half_round(float v) { return (float) (_Float16) v; }
 __device__ __forceinline__ float h16(uint16_t h) { _Float16 f; memcpy(&f, &h, 2); return (float) f; }
+#else
+__device__ __forceinline__ float half_round(float v) { return __half2float(__float2half_rn(v)); }
+__device__ __forceinline__ float h16(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+#endif
+// the two expressions that are a builtin on one backend and a device intrinsic on the other (macros, so the HIP
+// expansion is the original token sequence)
+#if defined(STRATA_USE_HIP)
+#define EXL3_FMAF(a, b, c) __builtin_fmaf(a, b, c)
+#define EXL3_SHFL_XOR(v, mask) __shfl_xor(v, mask)
+#else
+#define EXL3_FMAF(a, b, c) __fmaf_rn(a, b, c)
+#define EXL3_SHFL_XOR(v, mask) __shfl_xor_sync(0xFFFFFFFFu, v, mask)
+#endif
 
 __device__ __forceinline__ uint32_t lop3_dev(uint32_t a, uint32_t b, uint32_t c, uint32_t imm) {
     uint32_t r = 0;
@@ -59,7 +77,7 @@ __device__ __forceinline__ float decode_value(uint32_t w) {
         const uint32_t x = w * 0x83DCD12Du;
         const uint32_t s = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24);
         // h2f(0x6400 + s) == 1024 + s exactly for s <= 1020
-        return half_round(__builtin_fmaf(1024.0f + (float) s, 0.0067672729492187500f, -10.3828125f));
+        return half_round(EXL3_FMAF(1024.0f + (float) s, 0.0067672729492187500f, -10.3828125f));
     } else {
         uint32_t x = w;
         if constexpr (CB == 1) x *= 0xCBAC1FEDu; else x = x * 89226354u + 64248484u;
@@ -68,6 +86,7 @@ __device__ __forceinline__ float decode_value(uint32_t w) {
     }
 }
 
+#if defined(STRATA_USE_HIP)
 typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
 // two mul1 codebook values from two windows: byte sums by v_sad_u8, the affine map as one packed fp16 fma
 __device__ __forceinline__ void decode_pair_mul1(uint32_t wa, uint32_t wb, float& va, float& vb) {
@@ -90,10 +109,17 @@ __device__ __forceinline__ half2_t decode_pair_mul1_h2(uint32_t wa, uint32_t wb)
     return __builtin_elementwise_fma(h, half2_t{(_Float16) 0.0067672729492187500f, (_Float16) 0.0067672729492187500f},
                                      half2_t{(_Float16) -10.3828125f, (_Float16) -10.3828125f});
 }
+#endif
 template <int CB>
 __device__ __forceinline__ void decode_pair(uint32_t wa, uint32_t wb, float& va, float& vb) {
+#if defined(STRATA_USE_HIP)
     if constexpr (CB == 2) decode_pair_mul1(wa, wb, va, vb);
     else { va = decode_value<CB>(wa); vb = decode_value<CB>(wb); }
+#else
+    // CUDA arm: decode_value<2> is the codec's own mul1 formula (the fp16-rounded reference value the CPU codec
+    // defines) for both windows; __builtin_amdgcn_sad_u8 and the packed ext-vector fma do not exist here.
+    va = decode_value<CB>(wa); vb = decode_value<CB>(wb);
+#endif
 }
 
 // words a lane must load for its 8 windows (exact, over all 32 lanes) for integer K
@@ -145,13 +171,17 @@ struct GemvArgs {
     const uint16_t* fsuh_m = nullptr;            // 3 (dense): the matrix's suh; fx / fx_row its input rows
 };
 
+#if defined(STRATA_USE_HIP)
 __device__ __forceinline__ float h16f(uint16_t h) { return (float) __builtin_bit_cast(_Float16, h); }
+#else
+__device__ __forceinline__ float h16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+#endif
 __device__ __forceinline__ void fwht128_lanes_g(float (&x)[4], int lane) {   // = fwht128_lanes (defined below), normalized
 #pragma unroll
     for (int h = 1; h < 32; h <<= 1) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            const float o = __shfl_xor(x[q], h);
+            const float o = EXL3_SHFL_XOR(x[q], h);
             x[q] = (lane & h) ? (o - x[q]) : (x[q] + o);
         }
     }
@@ -301,6 +331,7 @@ __global__ void __launch_bounds__(kThreads) gemv_tiles_kernel(GemvArgs a) {
             if (tk >= a.ki) break;
             const uint64_t hi = ((uint64_t) wv[u][0] << 32) | wv[u][1], lo = ((uint64_t) wv[u][2] << 32) | wv[u][3];
             const int base = tk * 16 + r0;
+#if defined(STRATA_USE_HIP)
             if constexpr (X16 && CB == 2) {
                 // STRATA_EXL3_X16: the rotated activations as fp16 (ExLlamaV3's GEMV input form, our prompt path's too),
                 // two exact fp16 products a v_dot2_f32_f16 with f32 accumulation
@@ -321,6 +352,7 @@ __global__ void __launch_bounds__(kThreads) gemv_tiles_kernel(GemvArgs a) {
                 }
                 continue;
             }
+#endif
             float v[8];
 #pragma unroll
             for (int j = 0; j < 8; j += 2) decode_pair<CB>(window_at(hi, lo, off[j]), window_at(hi, lo, off[j + 1]), v[j], v[j + 1]);
@@ -343,8 +375,8 @@ __global__ void __launch_bounds__(kThreads) gemv_tiles_kernel(GemvArgs a) {
     for (int t = 0; t < M; ++t)
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-            acc[t][c] += __shfl_xor(acc[t][c], 1);
-            acc[t][c] += __shfl_xor(acc[t][c], 2);
+            acc[t][c] += EXL3_SHFL_XOR(acc[t][c], 1);
+            acc[t][c] += EXL3_SHFL_XOR(acc[t][c], 2);
         }
     __shared__ float red[kWaves][M][16];
     if ((lane & 3) == 0) {
@@ -505,6 +537,7 @@ __global__ void slot_blobs_kernel(const uint8_t* base, uint64_t stride, const in
 template <int K, int CB>
 void launch_gemv_k(const GemvArgs& a, int jobs, int roles, int M, cudaStream_t st) {
     const dim3 grid((unsigned) (jobs * a.nj), (unsigned) roles);
+#if defined(STRATA_USE_HIP)
     // STRATA_EXL3_X16=1 (opt-in, research): multi-row windows with fp16 activations and dot2 (see the kernel)
     static const bool x16 = [] { const char* v = std::getenv("STRATA_EXL3_X16"); return v && v[0] == '1'; }();
     if (x16 && CB == 2 && M > 1) {
@@ -515,6 +548,7 @@ void launch_gemv_k(const GemvArgs& a, int jobs, int roles, int M, cudaStream_t s
         }
         return;
     }
+#endif
     switch (M) {
     case 1: gemv_tiles_kernel<K, CB, 1><<<grid, kThreads, 0, st>>>(a); break;
     case 2: gemv_tiles_kernel<K, CB, 2><<<grid, kThreads, 0, st>>>(a); break;
@@ -585,8 +619,8 @@ __global__ void __launch_bounds__(kThreads) down_post_kernel(DownPostArgs a) {
     for (int t = 0; t < M; ++t)
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-            acc[t][k] += __shfl_xor(acc[t][k], 1);
-            acc[t][k] += __shfl_xor(acc[t][k], 2);
+            acc[t][k] += EXL3_SHFL_XOR(acc[t][k], 1);
+            acc[t][k] += EXL3_SHFL_XOR(acc[t][k], 2);
         }
     if ((lane & 3) == 0) {
 #pragma unroll
@@ -666,8 +700,8 @@ __global__ void __launch_bounds__(512) gu_mid_kernel(GuMidArgs a) {
     for (int t = 0; t < M; ++t)
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-            acc[t][k] += __shfl_xor(acc[t][k], 1);
-            acc[t][k] += __shfl_xor(acc[t][k], 2);
+            acc[t][k] += EXL3_SHFL_XOR(acc[t][k], 1);
+            acc[t][k] += EXL3_SHFL_XOR(acc[t][k], 2);
         }
     if ((lane & 3) == 0) {
 #pragma unroll
@@ -979,9 +1013,13 @@ bool exl3_moe_grouped(const unsigned long long* grp_ptr, const int32_t* grp_star
     m.z_gu = f; f += (size_t) cap_entries * 2 * FF;
     m.xh_d = f; f += (size_t) cap_entries * FF;
     m.z_d = f;
-    // STRATA_EXL3_DEC_FUSE (default on): the prescale and mid steps inside the two GEMVs' blocks (LDS), so a layer's
-    // grouped experts are 4 launches (expand, gate/up, down, post) instead of 6; same formulas, the Hadamard's
-    // butterfly order differs (ulp-level).  Off for rows whose gate/up input exceeds the LDS (> 60 KiB) or another codebook.
+    // STRATA_EXL3_DEC_FUSE (opt-in, default 0 = off; 1 = both steps, 2 = down only): the prescale and mid steps run
+    // inside the two GEMVs' blocks (LDS), so a layer's grouped experts are 4 launches (expand, gate/up, down, post) at
+    // 1 and 5 at 2, against 6 unfused.  Same formulas as the standalone kernels, but built by the lane-shuffle FWHT,
+    // not their shared-memory butterfly, so bit-identity is not claimed; the CPU-referenced parity is unchanged
+    // (decode window 3.12e-5, grouped plan 3.56e-5; threshold 1e-4).  Guarded to the mul1 codebook, K 2..6 and
+    // Mrows*max(H, FF)*4 <= 61440 B of LDS; measured slower (P8 decode window 0.41 / 0.29 vs 0.24 ms a layer), so it
+    // stays off unless requested.
     static const int fuse_env = [] { const char* v = std::getenv("STRATA_EXL3_DEC_FUSE"); return v ? std::atoi(v) : 0; }();   // 0 off (default), 1 both, 2 down only - measured slower (P8), research
     const int Mrows = max_rows;
     const size_t lds_gu = (size_t) Mrows * H * sizeof(float), lds_d = (size_t) Mrows * FF * sizeof(float);
@@ -1066,10 +1104,14 @@ __global__ void codebook_check_kernel(uint32_t* out) {
     if (w >= 32768u) return;
     float a, b;
     decode_pair<CB>(w, w | 0x8000u, a, b);
+#if defined(STRATA_USE_HIP)
     const _Float16 ha = (_Float16) a, hb = (_Float16) b;
     uint16_t ua, ub;
     memcpy(&ua, &ha, 2); memcpy(&ub, &hb, 2);
     out[w] = ua; out[w | 0x8000u] = ub;
+#else
+    out[w] = __half_as_ushort(__float2half_rn(a)); out[w | 0x8000u] = __half_as_ushort(__float2half_rn(b));
+#endif
 }
 }  // namespace
 
@@ -1094,7 +1136,7 @@ __device__ __forceinline__ void fwht128_lanes(float (&x)[4], int lane) {
     for (int h = 1; h < 32; h <<= 1) {
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            const float o = __shfl_xor(x[q], h);
+            const float o = EXL3_SHFL_XOR(x[q], h);
             x[q] = (lane & h) ? (o - x[q]) : (x[q] + o);
         }
     }
@@ -1160,18 +1202,26 @@ __device__ __forceinline__ void recon_block(float* w, const uint16_t* trellis, c
     for (int j = wave; j < 128; j += 8) {
         uint16_t* o = out + (size_t) ((bj - bj0) * 128 + j) * out_stride + (size_t) bi * 128;
 #pragma unroll
+#if defined(STRATA_USE_HIP)
         for (int q = 0; q < 4; ++q) {
             const _Float16 hv = (_Float16) w[lds_at(lane + 32 * q, j)];
             uint16_t b; memcpy(&b, &hv, 2);
             o[lane + 32 * q] = b;
         }
+#else
+        for (int q = 0; q < 4; ++q) o[lane + 32 * q] = __half_as_ushort(__float2half_rn(w[lds_at(lane + 32 * q, j)]));
+#endif
     }
 }
 
 template <int K, int CB>
 __global__ void __launch_bounds__(256) recon_kernel(const uint16_t* trellis, const uint16_t* suh, const uint16_t* svh,
                                                     int ki, int nj, int bj0, uint16_t* out, long out_stride) {
+#if defined(STRATA_USE_HIP)
     __shared__ float w[128 * 128];
+#else
+    extern __shared__ float w[];   // sm_86: 64 KiB is above the 48 KiB static limit (dynamic LDS, see launch_recon_cb)
+#endif
     recon_block<K, CB>(w, trellis, suh, svh, ki, nj, (int) blockIdx.x, (int) blockIdx.y + bj0, bj0, out, out_stride);
 }
 
@@ -1181,25 +1231,48 @@ struct ReconRole { const uint16_t* tr; const uint16_t* su; const uint16_t* sv; i
 struct ReconExpert { ReconRole r[3]; };
 template <int K, int CB>
 __global__ void __launch_bounds__(256) recon_expert_kernel(ReconExpert a) {
+#if defined(STRATA_USE_HIP)
     __shared__ float w[128 * 128];
+#else
+    extern __shared__ float w[];   // sm_86: dynamic LDS (see launch_recon_cb)
+#endif
     const ReconRole& r = a.r[blockIdx.z];
     const int nbi = r.ki / 8, nblk = nbi * (r.nj / 8);
     if ((int) blockIdx.x >= nblk) return;
     recon_block<K, CB>(w, r.tr, r.su, r.sv, r.ki, r.nj, (int) blockIdx.x % nbi, (int) blockIdx.x / nbi, 0, r.out, r.stride);
 }
 
+// reconstruct's block tile is 64 KiB of LDS.  gfx12 takes it as a static array; sm_86's static limit is 48 KiB, so the
+// CUDA arm declares it as dynamic shared memory and opts in per kernel before the first launch (8.6: up to 99 KiB).
+// EXL3_RECON_LDS_SIZE is the same 0 the original launches passed on gfx12, so the HIP expansion is unchanged text.
+#if defined(STRATA_USE_HIP)
+#define EXL3_RECON_LDS_SIZE 0
+#else
+#define EXL3_RECON_LDS_SIZE (128 * 128 * (int) sizeof(float))
+#define EXL3_RECON_LDS_OPT_IN(...) cudaFuncSetAttribute(__VA_ARGS__, cudaFuncAttributeMaxDynamicSharedMemorySize, EXL3_RECON_LDS_SIZE)
+#endif
+
 template <int CB>
 void launch_recon_cb(int bits, const uint16_t* tr, const uint16_t* su, const uint16_t* sv, int ki, int nj, int bj0, int nbj,
                      uint16_t* out, long stride, cudaStream_t st) {
     const dim3 grid((unsigned) (ki / 8), (unsigned) nbj);
+#if !defined(STRATA_USE_HIP)
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<2, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<3, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<4, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<5, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<6, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<7, CB>);
+    EXL3_RECON_LDS_OPT_IN(recon_kernel<8, CB>);
+#endif
     switch (bits) {
-    case 2: recon_kernel<2, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 3: recon_kernel<3, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 4: recon_kernel<4, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 5: recon_kernel<5, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 6: recon_kernel<6, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 7: recon_kernel<7, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
-    case 8: recon_kernel<8, CB><<<grid, 256, 0, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 2: recon_kernel<2, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 3: recon_kernel<3, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 4: recon_kernel<4, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 5: recon_kernel<5, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 6: recon_kernel<6, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 7: recon_kernel<7, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
+    case 8: recon_kernel<8, CB><<<grid, 256, EXL3_RECON_LDS_SIZE, st>>>(tr, su, sv, ki, nj, bj0, out, stride); break;
     default: throw std::runtime_error("exl3 reconstruct: unsupported bitrate " + std::to_string(bits));
     }
 }
@@ -1235,7 +1308,10 @@ bool exl3_reconstruct_expert_f16(const uint8_t* blob, const core::Exl3ExpertDesc
                       (const uint16_t*) (blob + rr[i]->svh_off), rr[i]->ki, rr[i]->nj, outs[i], strides[i]};
             nmax = std::max(nmax, (rr[i]->ki / 8) * (rr[i]->nj / 8));
         }
-        recon_expert_kernel<4, 2><<<dim3(nmax, 1, 3), 256, 0, (cudaStream_t) stream>>>(a);
+#if !defined(STRATA_USE_HIP)
+        EXL3_RECON_LDS_OPT_IN(recon_expert_kernel<4, 2>);
+#endif
+        recon_expert_kernel<4, 2><<<dim3(nmax, 1, 3), 256, EXL3_RECON_LDS_SIZE, (cudaStream_t) stream>>>(a);
         return cudaPeekAtLastError() == cudaSuccess;
     }
     const core::Exl3RoleDesc* r[3] = {&d.gate, &d.up, &d.down};
@@ -1265,6 +1341,7 @@ bool exl3_reconstruct_expert_f16(const uint8_t* blob, const core::Exl3ExpertDesc
 // for each of the two L' four windows of one word pair (K = 4).  A rows are stored in the same order.
 // A workgroup: MT rows of one expert x 128 output columns, 8 waves (one 16-column tile each, MT/16 WMMAs per decoded
 // tile); the epilogues pass through 32 KB of LDS 64 rows at a time (silu(gate) waits in registers).
+#if defined(STRATA_USE_HIP)
 namespace {
 typedef _Float16 pf_h8 __attribute__((ext_vector_type(8)));
 typedef float pf_f8 __attribute__((ext_vector_type(8)));
@@ -1865,5 +1942,19 @@ bool exl3_dense_wmma_f32(const float* x, long x_row, int rows, const Exl3Mat& m,
     else pf_dense_gemm_kernel<MT, 6><<<grid, 256, 0, cs>>>(xr, rows, tr, m.svh, m.ki, m.nj, y, y_row);
     return cudaPeekAtLastError() == cudaSuccess;
 }
+#else
+// CUDA arm: this whole section is the gfx12 WMMA prompt path (clang ext-vector types + AMDGCN builtins).  Every host
+// gate answers false here, so the engine keeps the portable f32 GEMV and exl3_reconstruct_f16 it used before this
+// translation unit could be compiled for CUDA at all; exl3_prefill_group_max keeps its 64-entry group bound, which
+// prefill uses for buffer sizing before it asks exl3_prefill_fused_supported.
+bool exl3_smallm_eligible(const Exl3Mat&, int) { return false; }
+bool exl3_smallm_gemv(const float*, long, int, const Exl3Mat&, float*, long, cudaStream_t) { return false; }
+int exl3_prefill_group_max() { return 64; }
+bool exl3_prefill_fused_supported(const core::Exl3ExpertDesc&) { return false; }
+bool exl3_moe_prefill_group(const uint8_t* const*, const int*, const int*, int, const core::Exl3ExpertDesc&,
+                            const uint16_t*, uint16_t*, uint16_t*, float*, void*, const int32_t*) { return false; }
+bool exl3_dense_wmma_supported(const Exl3Mat&) { return false; }
+bool exl3_dense_wmma_f32(const float*, long, int, const Exl3Mat&, float*, long, uint16_t*, void*) { return false; }
+#endif
 
 }  // namespace strata::kernels

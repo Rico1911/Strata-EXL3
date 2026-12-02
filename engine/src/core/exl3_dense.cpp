@@ -136,6 +136,12 @@ struct Exl3Dense::Impl {
     std::vector<void*> dev_allocs;
     int device = -1;
     uint64_t exl3_bytes = 0, arena_bytes = 0;
+    // The two deq roles of one QSA layer (indexer.q_proj.weight and indexer.k_proj.weight) are
+    // column slices of the SAME trellis and together cover all of its output columns, so the full
+    // weight is reconstructed once per tensor and both roles slice it.  Rebuilding it per role did
+    // exactly twice the reconstruct work (measured 2.0x on the deq load step, see EXL3-PORT-STATUS.md).
+    std::string deq_key;
+    std::vector<uint16_t> deq_w;
 
     explicit Impl(const std::string& d) : dir(d), model(d) {
         if (cudaGetDevice(&device) != cudaSuccess) throw std::runtime_error("exl3: no CUDA device");
@@ -150,6 +156,20 @@ struct Exl3Dense::Impl {
         if (cudaMalloc(&p, bytes ? bytes : 1) != cudaSuccess) throw std::runtime_error("exl3: cudaMalloc failed");
         dev_allocs.push_back(p); return p;
     }
+    // The reconstructed original-basis weight of one deq tensor (fp16, [in][out] row-major), built
+    // on the first role that needs it and reused by the next: the two roles are staged back to back.
+    const std::vector<uint16_t>& deq_full(const std::string& hf, const Exl3Linear& L) {
+        const size_t n = (size_t)L.in() * L.out();
+        if (deq_key != hf || deq_w.size() != n) {
+            deq_w.assign(n, 0);
+            strata::kernels::cpu::exl3_reconstruct_weight(L.trellis, L.ki, L.nj, L.bits,
+                (strata::kernels::cpu::Exl3Codebook)L.cb, L.suh, L.svh, deq_w.data());
+            deq_key = hf;
+        }
+        return deq_w;
+    }
+    // load-time only: do not keep the last reconstructed deq tensor alive for the inference lifetime
+    void release_deq_cache() { deq_key.clear(); std::vector<uint16_t>().swap(deq_w); }
     const StTensor* raw(const std::string& name) { return model.meta(name); }
     void read_f32(const std::string& name, std::vector<float>& out) {
         const StTensor* t = model.meta(name);
@@ -176,9 +196,8 @@ bool stage_role(Exl3Dense::Impl& im, const RoleSpec& r, const ModelGeometry& g, 
                 const std::string& eng, uint8_t*& dst, WeightRef& out, std::string& err) {
     if (r.deq) {
         Exl3Linear L = im.model.linear(hf);
-        std::vector<uint16_t> w((size_t)L.in() * L.out());
-        strata::kernels::cpu::exl3_reconstruct_weight(L.trellis, L.ki, L.nj, L.bits,
-            (strata::kernels::cpu::Exl3Codebook)L.cb, L.suh, L.svh, w.data());
+        // one reconstruct per deq tensor: both indexer roles are slices of this one weight (see Impl::deq_full)
+        const std::vector<uint16_t>& w = im.deq_full(hf, L);
         const bool q = r.xf == Xf::SplitQ;
         const int oc = q ? L.out() * 4 / 5 : L.out() / 5, c0 = q ? 0 : oc * 4;
         std::vector<float> engf((size_t)L.in() * oc);
@@ -374,6 +393,7 @@ bool Exl3Dense::build(const std::string& model_dir, WeightTable& wt, const Model
             w.data = nullptr;
             wt.set(s.engine, w);
         }
+        im.release_deq_cache();   // every deq role is staged; do not hold the last reconstructed weight
         uint8_t* arena = (uint8_t*)im.alloc((size_t)need);
         im.arena_bytes = need;
         if (cudaMemcpy(arena, host_arena.data(), (size_t)need, cudaMemcpyHostToDevice) != cudaSuccess) {

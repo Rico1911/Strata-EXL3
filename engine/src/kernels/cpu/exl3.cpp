@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/exl3.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -159,7 +160,7 @@ const float (*had128())[128] {
         auto table = new float[128][128];
         for (int i = 0; i < 128; ++i)
             for (int j = 0; j < 128; ++j)
-                table[i][j] = ((__builtin_popcount((unsigned)(i & j)) & 1) ? -1.0f : 1.0f) /
+                table[i][j] = ((std::bitset<32>((unsigned)(i & j)).count() & 1) ? -1.0f : 1.0f) /
                               std::sqrt(128.0f);
         return table;
     }();
