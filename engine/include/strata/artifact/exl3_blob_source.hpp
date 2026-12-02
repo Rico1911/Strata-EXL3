@@ -82,12 +82,12 @@ public:
             try { L = model_.linear(base); } catch (...) { return false; }
             // The copy lengths come from desc_, not from the tensor, so a tensor that disagrees with
             // the canonical layout must be refused here: memcpy would otherwise truncate a plane or
-            // copy the neighbouring tensor's bytes and still report success.  copy_blob gets the same
-            // rejection from pread's nb != bytes; this is the mapped path's equivalent.  (The data
+            // copy the neighbouring tensor's bytes and still report success. Reject codebook mismatch too.
+            // The pread path checks byte lengths only; full inventory validation is separate. (The data
             // pointers are never null for a tensor linear() accepted; the check states the contract.)
             if (!L.trellis || !L.suh || !L.svh ||
                 L.ki != rd[r]->ki || L.nj != rd[r]->nj ||
-                L.bits != rd[r]->bits || L.frac != rd[r]->frac) {
+                L.bits != rd[r]->bits || L.frac != rd[r]->frac || L.cb != rd[r]->cb) {
                 return false;
             }
             std::memcpy(dst + rd[r]->trellis_off, L.trellis, rd[r]->trellis_bytes());

@@ -224,6 +224,12 @@ int main(int argc, char** argv) {
             Exl3BlobReader k5(dir.string(), 2560, 640, 5);   // ki/nj equal, words 80 vs 64
             rejects("bits=5", k5);
         }
+        {
+            Exl3BlobReader wrong_cb(dir.string(), 2560, 640, 4, strata::core::kExl3CbMcg);
+            std::vector<uint8_t> d(wrong_cb.blob_bytes(), 0xAB);
+            check(wrong_cb.ok(), "alternate codebook descriptor is valid");
+            check(!wrong_cb.copy_blob_mapped(0, 0, d.data()), "mapped rejects same-size wrong codebook");
+        }
     } catch (const std::exception& e) {
         std::printf("FAIL setup: %s\n", e.what());
         ++g_fails;
