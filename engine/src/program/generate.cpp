@@ -271,6 +271,10 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
 // *mismatch).  Text line: `TF req ci fy lp(fy) top1 lp1 lp2 pick | K id:lp pairs`; full: {int32 req, ci, V; V fp16}.
 static void tf_write_row(std::FILE* txt, std::FILE* full, int topk, int req, int64_t ci, int32_t fy, int32_t pick,
                          const std::vector<float>& row, int64_t V, int64_t* mismatch) {
+    if (V < 2 || (uint64_t) V > row.size() || fy < 0 || fy >= V) {
+        std::fprintf(stderr, "strata: invalid teacher-forcing logit row or token\n");
+        return;
+    }
     static std::vector<int32_t> idx;
     static std::vector<uint16_t> h;
     int32_t am = 0;
@@ -281,10 +285,10 @@ static void tf_write_row(std::FILE* txt, std::FILE* full, int topk, int req, int
     const double lz = mx + std::log(z);
     if (am != pick && mismatch != nullptr) ++*mismatch;
     if (txt != nullptr) {
-        const int K = (int) std::min<int64_t>(topk, V);
+        const int K = (int) std::clamp<int64_t>(topk, 0, V);
         idx.resize((size_t) V);
         for (int64_t v = 0; v < V; ++v) idx[(size_t) v] = (int32_t) v;
-        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+        std::partial_sort(idx.begin(), idx.begin() + std::max(2, K), idx.end(),
                           [&](int32_t a, int32_t c) { return row[(size_t) a] > row[(size_t) c]; });
         std::fprintf(txt, "TF %d %lld %d %.6f %d %.6f %.6f %d |", req, (long long) ci, fy, row[(size_t) fy] - lz, idx[0],
                      row[(size_t) idx[0]] - lz, row[(size_t) idx[1]] - lz, pick);
@@ -10274,7 +10278,7 @@ int main(int argc, char** argv) {
         int64_t q2 = 0;
         if (const char* t = std::getenv("STRATA_EP_TI"); t != nullptr && std::getenv("STRATA_HETERO_WORKER_CMD") != nullptr &&
                                                          std::getenv("STRATA_HETERO_WORKER") == nullptr)
-            q2 = std::clamp<int64_t>(std::atoll(t), 0, g.n_expert - q0 - 1);
+            q2 = std::clamp<int64_t>(std::atoll(t), 0, std::max<int64_t>(0, g.n_expert - q0 - 1));
         // C-EP-TRANSPORT, the EP-aware RAM complement: STRATA_EP_CPU=N | auto - the N coldest experts of every layer stay in
         // RAM, computed by the CPU pool inside the EP window (auto: what card o.ep_device cannot hold beside its reserve, the
         // owner-prefill buffers and a 512 MiB margin for the window's buffers). Unset: every expert on a GPU, as before.

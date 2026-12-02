@@ -182,9 +182,10 @@ bool EpPeer::finish(std::string& err) {
     (void) cudaMemcpy(&c, ctr_, 4, cudaMemcpyDeviceToHost);
     const volatile uint32_t* fin = (const volatile uint32_t*) (host_ + rg_.inflag);
     const volatile uint32_t* frt = (const volatile uint32_t*) (host_ + rg_.ret);
+    const auto flag = [&](const volatile uint32_t* p, int r) -> uint32_t { return r < rg_.rings ? p[(size_t) r * 16] : 0u; };
     std::snprintf(b, sizeof b, "ep peer: %s (ring %u, plan error %u; its epoch %u, push flags r1 %u r48 %u, return flags r1 %u r48 %u)",
-                  pe ? "an entry this peer does not hold" : "a wait for card 0 ran to its bound", e, pe, c, fin[16], fin[48 * 16],
-                  frt[16], frt[48 * 16]);
+                  pe ? "an entry this peer does not hold" : "a wait for card 0 ran to its bound", e, pe, c, flag(fin, 1), flag(fin, 48),
+                  flag(frt, 1), flag(frt, 48));
     err = b;
     return false;
 }

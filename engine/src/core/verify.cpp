@@ -4149,6 +4149,8 @@ bool Verifier::ep_init(std::string& err) {
 }
 
 void Verifier::ep_free() {
+    ep_watch_stop_.store(true);
+    if (ep_watch_th_.joinable()) ep_watch_th_.join();
     if (!ep_on()) return;
     ep_flush_on_.store(false);
     ep_flush_stop_.store(true);
@@ -4239,14 +4241,17 @@ bool Verifier::ep_check(std::string& err) {
         { const OnDevice on0(device_); (void) cudaMemcpy(&c0, ep_ctr0_, 4, cudaMemcpyDeviceToHost); }
         if (ep_amd()) { const OnDevice on1(ep_cfg_.device); (void) cudaMemcpy(&c1, ep_ctr1_, 4, cudaMemcpyDeviceToHost); }
         (void) cudaGetLastError();
-        const auto in = [&](int r) { return ((volatile const uint32_t*) ep_inflag_)[(size_t) r * 16]; };
-        const auto rt = [&](int r) { return ((volatile const uint32_t*) ep_ret_)[(size_t) r * 16]; };
+        const auto flag = [&](const void* p, int r) -> uint32_t {
+            return p != nullptr && r >= 0 && r < g_->n_layers * 2 + 2 ? ((volatile const uint32_t*) p)[(size_t) r * 16] : 0u;
+        };
+        const auto in = [&](int r) { return flag(ep_inflag_, r); };
+        const auto rt = [&](int r) { return flag(ep_ret_, r); };
         std::fprintf(stderr, "strata verify: expert parallel state: epoch card0 %u card1 %u; push flags r1 %u r2 %u r48 %u; "
                              "return flags r1 %u r2 %u r48 %u; done word %s\n", c0, c1, in(1), in(2), in(48), rt(1), rt(2), rt(48),
                      "(device)");
         if (ti_host_ != nullptr) {   // the third owner's region as the host sees it
-            const auto tin = [&](int r) { return ((volatile const uint32_t*) (ti_host_ + ti_inflag_))[(size_t) r * 16]; };
-            const auto trt = [&](int r) { return ((volatile const uint32_t*) (ti_host_ + ti_ret_))[(size_t) r * 16]; };
+            const auto tin = [&](int r) { return flag(ti_host_ + ti_inflag_, r); };
+            const auto trt = [&](int r) { return flag(ti_host_ + ti_ret_, r); };
             std::fprintf(stderr, "strata verify: expert parallel state, third owner: push flags r1 %u r2 %u r48 %u; return flags r1 %u r2 %u r48 %u%s",
                          tin(1), tin(2), tin(48), trt(1), trt(2), trt(48), "\n");
         }
@@ -5022,11 +5027,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // mapped host memory) for the first few windows and prints when each first changed - the two cards' real timeline
             static std::atomic<int> ep_watch_n{0};
             static const bool ep_watch = std::getenv("STRATA_EP_WATCH") != nullptr;
-            if (ep_watch && ep_watch_n.fetch_add(1) < 3) {
+            if (ep_watch && ep_inflag_ != nullptr && ep_ret_ != nullptr && ep_watch_n.fetch_add(1) < 3) {
+                ep_watch_stop_.store(true);
+                if (ep_watch_th_.joinable()) ep_watch_th_.join();
+                ep_watch_stop_.store(false);
                 const volatile uint32_t* in = (const volatile uint32_t*) ep_inflag_;
                 const volatile uint32_t* rt = (const volatile uint32_t*) ep_ret_;
                 const int rings = (int) (le_ - lb_) * 2 + 1;
-                std::thread([in, rt, rings] {
+                ep_watch_th_ = std::thread([this, in, rt, rings] {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::vector<uint32_t> in0(rings + 1), rt0(rings + 1);
                     std::vector<double> tin(rings + 1, -1), trt(rings + 1, -1), tm1(rings + 1, -1), tm2(rings + 1, -1), tm3(rings + 1, -1);
@@ -5046,7 +5054,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                             if (tm3[r] < 0 && rt[(size_t) r * 16 + 3] != m30[r]) tm3[r] = ms;
                             all = all && (trt[r] >= 0 || r > rings / 2 + 1);
                         }
-                        if (all || ms > 60000) break;
+                        if (all || ep_watch_stop_.load() || ms > 60000) break;
                         std::this_thread::yield();
                     }
                     std::string s = "strata verify: EP watch (ms after the peer launch; per ring push / peer got it / planned / computed / return):";
@@ -5061,7 +5069,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                         }
                     s += " (first slow or missing return: ring " + std::to_string(first_bad) + ")";
                     std::fprintf(stderr, "%s\n", s.c_str());
-                }).detach();
+                });
             }
             if (ep_cfg_.ti != nullptr) {   // the third owner runs its window (its graph waits for this card's pushes)
                 const int Gw = groups_[T] > 0 ? groups_[T] : 1;

@@ -680,6 +680,8 @@ private:
     /// C-EP-TRANSPORT: the Windows HIP runtime batches submitted commands on the host; a card spinning for work still in the
     /// other card's unflushed batch waits to its bound (xprobe_d2d: 48-layer ping-pong 2008 ms -> 4.7-14 ms with a querying
     /// thread).  While an EP window is in flight this thread queries both streams every STRATA_EP_FLUSH_US (50) us.
+    std::thread ep_watch_th_;
+    std::atomic<bool> ep_watch_stop_{false};
     std::thread ep_flush_th_;
     std::atomic<bool> ep_flush_on_{false}, ep_flush_stop_{false};
     uint32_t* ep_ctr1_ = nullptr;                  ///< the peer's window epoch

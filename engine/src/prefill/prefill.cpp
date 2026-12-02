@@ -1709,6 +1709,7 @@ struct Prefill::Impl {
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
+    bool hand_borrowed[2] = {};
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
@@ -1848,7 +1849,7 @@ void Prefill::release() {
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
+        if (impl_->hand[b] && !impl_->hand_borrowed[b]) cudaFreeHost(impl_->hand[b]);
         if (impl_->hand_done[b]) cudaEventDestroy(impl_->hand_done[b]);
         for (cudaEvent_t& e : impl_->hand_ev[b])
             if (e) cudaEventDestroy(e);
@@ -2612,8 +2613,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
-    for (int b = 0; next_ != nullptr && hetero_ != nullptr && b < 2; ++b)   // P0 hetero: the mapping's prompt inputs
+    for (int b = 0; next_ != nullptr && hetero_ != nullptr && b < 2; ++b) {   // P0 hetero: borrowed mapping inputs
         m.hand[b] = hetero_->pin_host(b);
+        m.hand_borrowed[b] = m.hand[b] != nullptr;
+    }
     for (int b = 0; next_ != nullptr && b < 2; ++b)
         if (!m.hand[b] && cudaHostAlloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "prefill: the layer split's hand-off buffers";
@@ -10708,7 +10711,7 @@ bool ep_ti_prefill_serve(uint8_t* ep_host, uint8_t* ep_dev, uint64_t pf_base, co
     for (int64_t i = 0; i < h.n_exp; ++i) {
         const int32_t sl = cache.slot_of(h.layer, ex[i]);
         if (sl < 0) { err = "ep worker prefill: layer " + std::to_string(h.layer) + " expert " + std::to_string(ex[i]) + " is not this worker's"; return false; }
-        if ((i == 0 && of[0] != 0) || (i > 0 && of[i] != of[i - 1] + cn[i - 1]) || cn[i] < 1) { err = "ep worker prefill: the expert rows are not contiguous"; return false; }
+        if ((i == 0 && of[0] != 0) || (i > 0 && of[i] != of[i - 1] + cn[i - 1]) || cn[i] < 1 || of[i] < 0 || (int64_t) of[i] + cn[i] > h.n_rows) { err = "ep worker prefill: the expert rows are not contiguous"; return false; }
         if (cn[i] >= gemm_min) { wide.push_back({i, cache.device_slot(sl)}); continue; }
         gp.push_back((unsigned long long) (uintptr_t) cache.device_slot(sl));
         gs.push_back((int32_t) dst.size());

@@ -90,7 +90,10 @@ bool HeteroStage::view_for_device(int dev, uint8_t** host, uint8_t** devp, std::
         cudaSetDevice(dev);
         cudaError_t e = cudaHostRegister(view2_, (size_t) bytes_, cudaHostRegisterMapped);
         void* d = nullptr;
-        if (e == cudaSuccess) e = cudaHostGetDevicePointer(&d, view2_, 0);
+        if (e == cudaSuccess) {
+            e = cudaHostGetDevicePointer(&d, view2_, 0);
+            if (e != cudaSuccess || d == nullptr) (void) cudaHostUnregister(view2_);
+        }
         cudaSetDevice(prev);
         if (e != cudaSuccess || d == nullptr) {
             UnmapViewOfFile(view2_);
@@ -129,6 +132,10 @@ bool HeteroStage::open_leader(const HeteroGeom& g, const std::string& worker_cmd
     name_ = "Local\\strata-hetero-" + std::to_string(GetCurrentProcessId());
     map_ = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD) (bytes_ >> 32), (DWORD) bytes_, name_.c_str());
     if (map_ == nullptr) { err = "hetero: CreateFileMapping failed " + std::to_string(GetLastError()); return false; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle((HANDLE) map_); map_ = nullptr;
+        err = "hetero: refusing to overwrite an existing shared mapping"; return false;
+    }
     view_ = (uint8_t*) MapViewOfFile((HANDLE) map_, FILE_MAP_ALL_ACCESS, 0, 0, bytes_);
     if (view_ == nullptr) { err = "hetero: MapViewOfFile failed " + std::to_string(GetLastError()); return false; }
     std::memset(view_, 0, kCtrlBytes + kHeteroRing * sizeof(HeteroCmd));
