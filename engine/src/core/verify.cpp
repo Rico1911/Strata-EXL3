@@ -12,6 +12,8 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/hetero_stage.hpp"
+#include "strata/core/ep_peer.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -118,6 +120,41 @@ bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, co
 bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err);   // dflash2.inc
 }  // namespace strata::metal_engine
 #endif
+
+namespace {
+// P0 hetero: the stage after the worker runs in the engine's SERIAL split order (the order the validated AMD split uses:
+// sync, then launch the next stage) - the leader waits until the worker has executed the window before that stage runs,
+// and that stage reads H2 with no GPU flag wait (measured: hetero12 het-noflag PASS; the flag-waiting consumer behind a
+// serial producer, hetero9, gave NaN - an untested engine combination).  STRATA_HETERO_OVERLAP=1 (opt-in, for the
+// later async work): the GPU flag order instead.  STRATA_HETERO_SYNC=1 / STAGED: also scan H2 on the host (diagnostic).
+bool hetero_overlap() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HETERO_OVERLAP"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+bool hetero_sync_check(strata::core::HeteroStage* h, int T, std::string& err) {
+    static const bool scan = [] { const char* v = std::getenv("STRATA_HETERO_SYNC"); return v != nullptr && v[0] == '1'; }();
+    if (hetero_overlap() && !h->staged()) return true;
+    if (!h->wait_done(err, 120000)) return false;
+    if (!scan && !h->staged()) return true;
+    const float* x = h->h2_host();
+    const size_t n = (size_t) T * (size_t) h->geom().handoff_floats;
+    size_t bad = 0, first = (size_t) -1;
+    double mx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = ((volatile const float*) x)[i];
+        if (!std::isfinite(v)) { if (bad++ == 0) first = i; } else mx = std::max(mx, (double) std::fabs(v));
+    }
+    std::fprintf(stderr, "strata hetero sync: window T %d done (posted %llu); H2 as the leader reads it: %zu of %zu non-finite (max |x| %.3g)%s\n",
+                 T, (unsigned long long) h->posted(), bad, n, mx, h->staged() ? "; staged for the next stage" : "");
+    if (bad != 0) {   // fail closed: no downstream propagation of a bad hand-off
+        err = "hetero: H2 holds " + std::to_string(bad) + " non-finite values (first float " + std::to_string(first) + " of " +
+              std::to_string(n) + ")";
+        return false;
+    }
+    h->stage_h2(T);
+    return true;
+}
+}  // namespace
 
 namespace strata::core {
 namespace {
@@ -1020,7 +1057,7 @@ Verifier::~Verifier() {
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_epx_, h_epids_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1246,6 +1283,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    if (ok && ep_on() && ep_cfg_.notcpu_on0 != nullptr && h_epx_ == nullptr) {   // the EP-aware RAM complement
+        const uint64_t ns = 2 * (uint64_t) g.n_layers;
+        ok = mapped(ns * T * N * 4, (void**) &h_epx_, (void**) &m_epx_) && mapped(ns * T * K * 4, (void**) &h_epids_, (void**) &m_epids_);
+    }
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
@@ -1419,6 +1460,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         staged_ptr_ = fuse_fetch_on() ? b.take<unsigned long long>(kStagingBlobs) : nullptr;   // last: the rest as before
         // STRATA_FUSE_SWIGLU_GU: the expdec gate/up kernel's column-chunk counters, a set per group (zeroed with the arena)
         sw_cnt_ = strata::kernels::native_expert_fuse_sw_gu() ? b.take<uint32_t>(2 * 4096) : nullptr;
+        ep_cplan_ = ep_on() && ep_cfg_.cold_base != nullptr ? b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16)) : nullptr;
     };
     Bump count;
     carve(count);
@@ -1582,7 +1624,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {
                 for (int64_t e = 0; e < g.n_expert; ++e) {
                     const int64_t i = l * g.n_expert + e;
-                    if (hits.h_res[i] < 0 && !(ep_on() && ep_cfg_.h_res1 != nullptr && ep_cfg_.h_res1[i] >= 0)) {
+                    if (hits.h_res[i] < 0 && !(ep_on() && ep_cfg_.h_res1 != nullptr && ep_cfg_.h_res1[i] >= 0) &&
+                        !(ep_on() && ep_cfg_.h_res2 != nullptr && ep_cfg_.h_res2[i] >= 0) &&   // (or the third owner)
+                        !(ep_on() && ep_cfg_.h_cpu != nullptr && ep_cfg_.h_cpu[i] >= 0)) {    // (or the CPU: the RAM complement)
                         all_ok = false;   // with a peer, the table holds what the PEER keeps as well
                         break;
                     }
@@ -1649,7 +1693,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         exl3_ = wq != nullptr && wq->exl3 != nullptr;
         if (exl3_) {
-            if (ep_on()) { err = "verify: expert parallelism is not supported for EXL3 weights"; return false; }
             int max_in = (int) g.n_embd, max_out = (int) g.n_embd;
             for (const auto& kv : wt.all())
                 if (kv.second.exl3 != nullptr) {
@@ -1678,7 +1721,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
-    if (ep_on())
+    if (ep_on() && !ep_amd() && ep_cfg_.ti == nullptr)
+        std::fprintf(stderr, "strata verify: layers [%lld, %lld): the pairs this card does not hold are streamed in place from pinned "
+                             "blobs inside the window (zero-doorbell graph)\n", (long long) lb_, (long long) le_);
+    else if (ep_on() && !ep_amd())
+        std::fprintf(stderr, "strata verify: expert parallel, layers [%lld, %lld): the third owner (CUDA worker) computes the "
+                             "experts this card does not hold (inbox %.1f KiB per group, spin bound %u)\n", (long long) lb_,
+                     (long long) le_, ep_slot_bytes_ / 1024.0, ep_spin_);
+    else if (ep_on())
         std::fprintf(stderr, "strata verify: expert parallel with card %d: the peer computes the experts this card "
                              "does not hold (inbox %.1f KiB per group, spin bound %u)\n",
                      ep_cfg_.device, ep_slot_bytes_ / 1024.0, ep_spin_);
@@ -1867,10 +1917,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // STRATA_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
 
-    // expert parallelism: both cards' first node advances their window epoch (the flags of this window carry it)
-    if (ep_on()) {
+    // expert parallelism: both cards' first node advances their window epoch (the flags of this window carry it) - in the
+    // all-resident variant only: the doorbell variant (a prompt loan / shrink in flight, hybrid split EP) runs no EP layer
+    if (ep_on() && ar_on()) {
         ep_bump(ep_ctr0_, cs);
-        ep_bump(ep_ctr1_, ep_q_);
+        if (ep_amd()) {   // the peer's bump on the peer's device, like every other peer kernel (epF: recorded with card 0 current, card 1's
+            // epoch stayed 0 - its waits passed at once, its return flags carried 0, card 0 waited every layer to its bound)
+            const OnDevice on_peer(ep_cfg_.device);
+            ep_bump(ep_ctr1_, ep_q_);
+        }
     }
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -3164,6 +3219,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              ep_cfg_.res1_on0 + l * g.n_expert, 1, (int) g.n_expert, hits_.cache_base, slot_off_d_,
                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
                              (long long) max_t_ * K, cs, m_plan_err_);
+            if (ep_cfg_.cold_base != nullptr)   // STRATA_EP_COLD=stream: the cold entries, their blobs in pinned host memory
+                resident_plan_ep(ids_ + tb * K, n * (int) K, (int) K, ep_cfg_.cold_slot_on0 + l * g.n_expert,
+                                 ep_cfg_.notcpu_on0 + l * g.n_expert, 1, (int) g.n_expert, ep_cfg_.cold_base, ep_cfg_.cold_off,
+                                 (long long) hits_.blob, ep_cplan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                 (long long) max_t_ * K, cs, nullptr);
         } else if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -3281,29 +3341,64 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // for them, plans and computes its own entries and sends their rows with this ring's return flag, which
             // post() waits for before the copy into parts_.
             const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
-            const size_t xq_bytes = (size_t) n * (N / 32) * 36;
+            const bool x3 = strata::kernels::cpu::expert_layout().exl3;   // (EXL3: the f32 rows the experts read)
+            const size_t xq_bytes = (size_t) n * (x3 ? N * 4 : (N / 32) * 36);
             uint8_t* slot0 = (uint8_t*) ep_inbox_d0_ + (size_t) grp * ep_slot_bytes_;
             uint8_t* slot1 = ep_in1_ + (size_t) grp * ep_slot_bytes_;
-            ep_push(ids_ + tb * K, n * (int) K, nat_xq_ + (size_t) tb * (N / 32) * 36, xq_bytes, (int32_t*) slot0,
+            static const bool st_on = std::getenv("STRATA_EP_STAMPS") != nullptr;   // (diagnostic: per-stage GPU clocks)
+            if (st_on) ep_stamp((uint32_t*) ep_inflag_d0_ + (size_t) ring * 16, 0, cs);
+            if (ep_amd())
+            ep_push(ids_ + tb * K, n * (int) K, x3 ? (const uint8_t*) xm : nat_xq_ + (size_t) tb * (N / 32) * 36, xq_bytes, (int32_t*) slot0,
                     slot0 + ep_xq_off_, (uint32_t*) ep_inflag_d0_ + (size_t) ring * 16, ep_ctr0_, cs);
+            if (ti_dev_ != nullptr) {   // the third owner's inbox (the shared mapping), the same ids and rows, the same epoch
+                uint8_t* s2 = ti_dev_ + ti_inbox_ + (size_t) grp * ep_slot_bytes_;
+                ep_push(ids_ + tb * K, n * (int) K, x3 ? (const uint8_t*) xm : nat_xq_ + (size_t) tb * (N / 32) * 36, xq_bytes, (int32_t*) s2,
+                        s2 + ep_xq_off_, (uint32_t*) (ti_dev_ + ti_inflag_) + (size_t) ring * 16, ep_ctr0_, cs);
+            }
+            if (ep_cfg_.notcpu_on0 != nullptr && ep_cfg_.cold_base == nullptr)   // the fourth owner, the CPU: its doorbell, per layer
+                ep_cpu_publish(xm, ids_ + tb * K, hits_.d_res + l * g.n_expert, ep_cfg_.notcpu_on0 + l * g.n_expert,
+                               (int) g.n_expert, (int64_t) n * N, (int64_t) n * K, m_epx_ + (size_t) (ring - 1) * max_t_ * N,
+                               m_epids_ + (size_t) (ring - 1) * max_t_ * K, m_seq_, ring, cs);
+            if (ep_amd()) {
             const OnDevice on_peer(ep_cfg_.device);   // the peer's stream, its kernels
             ep_wait((const uint32_t*) ep_inflag_d1_ + (size_t) ring * 16, ep_ctr1_, ep_spin_, ep_err1_, ring, ep_q_);
+            uint32_t* st1 = (uint32_t*) ep_ret_d1_ + (size_t) ring * 16;
+            if (st_on) ep_stamp(st1, 0, ep_q_);
             ep_copy_uncached(slot1, (const uint8_t*) ep_inbox_d1_ + (size_t) grp * ep_slot_bytes_, ep_xq_off_ + xq_bytes,
                              ep_q_);
+            static const bool ep_marks = std::getenv("STRATA_EP_WATCH") != nullptr;   // (diagnostic: the peer's progress)
+            if (ep_marks) ep_bump((uint32_t*) ep_ret_d1_ + (size_t) ring * 16 + 1, ep_q_);
+            if (st_on) ep_stamp(st1, 1, ep_q_);
             const int64_t capx = (int64_t) max_t_ * K, cap = (int64_t) n * K;
             int32_t* pl1 = ep_plan1_ + (size_t) grp * (size_t) (plan_i32_ + 16);
             resident_plan_ep((const int32_t*) slot1, (int) cap, (int) K, ep_cfg_.res0_on1 + l * g.n_expert,
                              ep_cfg_.res1 + l * g.n_expert, 2, (int) g.n_expert, ep_cfg_.cache_base1, ep_cfg_.slot_off1,
                              (long long) ep_cfg_.blob1, pl1, (long long) capx, ep_q_, ep_plan_err1_);
+            if (ep_marks) ep_bump((uint32_t*) ep_ret_d1_ + (size_t) ring * 16 + 3, ep_q_);   // (watch: planned)
+            if (st_on) ep_stamp(st1, 2, ep_q_);
             const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            if (x3) {   // the peer's EXL3 experts over the f32 rows it received
+                if (!exl3_moe_grouped((const unsigned long long*) (pl1 + ptr_off), pl1 + 4, pl1, pl1 + 4 + capx + 1,
+                                      pl1 + 4 + capx + 1 + capx, (int) cap, strata::kernels::cpu::expert_layout().exl3_desc,
+                                      (const float*) (slot1 + ep_xq_off_), N, ep_rows1_ + (size_t) tb * K * N, N,
+                                      ep_scratch1_, ep_q_, n)) {
+                    err = "verify: expert parallel: the peer's EXL3 grouped experts could not be launched";
+                    return false;
+                }
+            } else {
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
             const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             native_expert_grouped(L, (const unsigned long long*) (pl1 + ptr_off), pl1 + 4, pl1, pl1 + 4 + capx + 1,
                                   pl1 + 4 + capx + 1 + capx, cap, cap, slot1 + ep_xq_off_, ep_scratch1_,
                                   ep_rows1_ + (size_t) tb * K * N, ep_q_, 0);
+            }
+            if (ep_marks) ep_bump((uint32_t*) ep_ret_d1_ + (size_t) ring * 16 + 2, ep_q_);
+            if (st_on) ep_stamp(st1, 3, ep_q_);
             ep_send_rows((float*) ep_rows_d1_ + (size_t) tb * K * N, ep_rows1_ + (size_t) tb * K * N,
                          (const int32_t*) slot1, ep_cfg_.res0_on1 + l * g.n_expert, (int) cap, N, ep_done1_,
                          (uint32_t*) ep_ret_d1_ + (size_t) ring * 16, ep_ctr1_, ep_q_);
+            if (st_on) ep_stamp(st1, 4, ep_q_);
+            }   // (ep_amd)
         }
         stamp(l, 18, grp);
         return true;
@@ -3370,10 +3465,51 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             stamp(l, 20, grp);
+            if (ep_on() && ep_cfg_.cold_base != nullptr) {   // STRATA_EP_COLD=stream: read in place over PCIe, before the waits
+                const int32_t* cp = ep_cplan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                if (!exl3_moe_grouped((const unsigned long long*) (cp + ptr_off), cp + 4, cp, cp + 4 + capx + 1,
+                                      cp + 4 + capx + 1 + capx, (int) cap, lay.exl3_desc, mixed_ + tb * N, N, hit_out, N,
+                                      x3_moe_, cs, n)) {
+                    err = "verify: expert parallel: the cold experts (pinned host blobs) could not be launched";
+                    return false;
+                }
+            }
             if (ep_on()) {   // the peer's rows are in the mapped region once its flag is up
+                static const bool st_on0 = std::getenv("STRATA_EP_STAMPS") != nullptr;
+                uint32_t* st0 = (uint32_t*) ep_inflag_d0_ + (size_t) ring * 16;
+                if (st_on0) ep_stamp(st0, 1, cs);
+                if (ep_amd()) {
                 ep_wait((const uint32_t*) ep_ret_d0_ + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
                 ep_copy_peer_rows(parts_out, (const float*) ep_rows_d0_ + (size_t) tb * K * N, ids_ + tb * K,
                                   hits_.d_res + l * g.n_expert, (int) cap, N, cs);
+                }
+                if (st_on0) ep_stamp(st0, 2, cs);
+                if (ti_dev_ != nullptr) {   // the third owner: its flag, its rows by DMA (not kernel loads of the mapping), then
+                                            // the copy of exactly its entries (overwriting what card 1's copy wrote there)
+                    ep_wait((const uint32_t*) (ti_dev_ + ti_ret_) + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
+                    if (st_on0) ep_stamp(st0, 4, cs);   // (stamps: the third owner's flag seen, before the DMA)
+                    // STRATA_EP_TI_DMA=0: read the rows straight from the mapping with the past-the-caches kernel loads card 1's
+                    // rows use (ep-stamps: the in-graph DMA node + copy cost 0.26-0.28 ms per layer, the flag only 0.03)
+                    // default since triEPn (2 matched pairs, token parity PASS): kernel loads; STRATA_EP_TI_DMA=1: the DMA node
+                    static const bool ti_dma = [] { const char* v = std::getenv("STRATA_EP_TI_DMA"); return v != nullptr && v[0] == '1'; }();
+                    if (ti_dma) {
+                        cudaMemcpyAsync(ti_rows_ + (size_t) tb * K * N, ti_host_ + ti_rowsoff_ + (size_t) tb * K * N * 4,
+                                        (size_t) cap * N * 4, cudaMemcpyHostToDevice, cs);
+                        ep_copy_peer_rows(parts_out, ti_rows_ + (size_t) tb * K * N, ids_ + tb * K, ep_cfg_.notti_on0 + l * g.n_expert,
+                                          (int) cap, N, cs);
+                    } else {
+                        ep_copy_peer_rows(parts_out, (const float*) (ti_dev_ + ti_rowsoff_) + (size_t) tb * K * N, ids_ + tb * K,
+                                          ep_cfg_.notti_on0 + l * g.n_expert, (int) cap, N, cs);
+                    }
+                    if (st_on0) ep_stamp(st0, 3, cs);
+                }
+                if (ep_cfg_.notcpu_on0 != nullptr && ep_cfg_.cold_base != nullptr) {   // the streamed cold rows (this card's)
+                    ep_copy_cpu_rows(parts_out, hit_out, ids_ + tb * K, hits_.d_res + l * g.n_expert,
+                                     ep_cfg_.notcpu_on0 + l * g.n_expert, (int) g.n_expert, (int) cap, N, nullptr, 0, cs);
+                } else if (ep_cfg_.notcpu_on0 != nullptr) {   // the CPU's rows (flag ring + 1: flag 1 is the PLE rows')
+                    ep_copy_cpu_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, ids_ + tb * K, hits_.d_res + l * g.n_expert,
+                                     ep_cfg_.notcpu_on0 + l * g.n_expert, (int) g.n_expert, (int) cap, N, m_flag_, ring + 1, cs);
+                }
             }
         } else if (dev_hits) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
@@ -3831,7 +3967,15 @@ void Verifier::refresh_ar() {
     const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
     int32_t lo = 0;
     const int32_t* r1 = ep_on() && ep_cfg_.h_res1 != nullptr ? ep_cfg_.h_res1 + lb_ * ne : nullptr;
-    for (int64_t i = 0; i < n; ++i) lo = std::min(lo, r1 != nullptr && r[i] < 0 ? r1[i] : r[i]);   // the peer's count
+    const int32_t* r2 = ep_on() && ep_cfg_.h_res2 != nullptr ? ep_cfg_.h_res2 + lb_ * ne : nullptr;   // C-EP-TRANSPORT: the third owner
+    const int32_t* r3 = ep_on() && ep_cfg_.h_cpu != nullptr ? ep_cfg_.h_cpu + lb_ * ne : nullptr;
+    for (int64_t i = 0; i < n; ++i) {
+        int32_t v = r[i];
+        if (v < 0 && r1 != nullptr) v = r1[i];   // the peer's count
+        if (v < 0 && r2 != nullptr) v = r2[i];   // ... and the third owner's
+        if (v < 0 && r3 != nullptr) v = r3[i];   // ... and the CPU's (the EP-aware RAM complement)
+        lo = std::min(lo, v);
+    }
     const bool off = lo < 0;
     if (off != ar_off_) {
         ar_off_ = off;
@@ -3852,22 +3996,27 @@ bool Verifier::ep_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, K = ss_->k, MT = max_t_;
     const int d0 = device_, d1 = ep_cfg_.device;
-    if (!strata::kernels::cpu::expert_layout().native) {
-        err = "verify: expert parallel needs a native pack";
+    // C-EP-TRANSPORT: EXL3 experts too - the peer runs exl3_moe_grouped on its own cache over the window's f32 rows
+    // (the same unweighted-rows-per-entry contract as this card's EXL3 path and as the native pack's)
+    const bool x3 = strata::kernels::cpu::expert_layout().exl3;
+    if (!strata::kernels::cpu::expert_layout().native && !x3) {
+        err = "verify: expert parallel needs a native pack or EXL3 experts";
         return false;
     }
     if (!all_resident_) {
         err = "verify: expert parallel: some experts are on neither card (every expert must be in one card's VRAM)";
         return false;
     }
-    if (d1 < 0 || d1 == d0 || ext_stream_ != nullptr) {   // not with pipelined windows
+    if ((ep_amd() && d1 == d0) || (!ep_amd() && ep_cfg_.ti == nullptr && ep_cfg_.cold_base == nullptr) || ext_stream_ != nullptr) {   // not with pipelined windows
         err = "verify: expert parallel needs a second card and no pipelined windows";
         return false;
     }
     if (const char* v = std::getenv("STRATA_EP_SPIN_MAX")) ep_spin_ = (uint32_t) std::strtoul(v, nullptr, 10);
     auto align = [](size_t b) { return (b + 255) / 256 * 256; };
-    ep_xq_off_ = align((size_t) MT * K * 4);
-    ep_slot_bytes_ = ep_xq_off_ + align((size_t) MT * (N / 32) * 36);
+    // (a third owner lays its region out with the mapping's row capacity: the inbox slots must match it byte for byte)
+    const int64_t MTl = ep_cfg_.ti != nullptr ? std::max<int64_t>(MT, ep_cfg_.ti->geom().rows) : MT;
+    ep_xq_off_ = align((size_t) MTl * K * 4);
+    ep_slot_bytes_ = ep_xq_off_ + align((size_t) MTl * (x3 ? N * 4 : (N / 32) * 36));   // (EXL3: f32 rows)
     const size_t flag_bytes = (size_t) (g.n_layers * 2 + 2) * 64;   // a 64-byte line per ring (G <= 2)
 
     int prev_dev = 0;
@@ -3877,6 +4026,7 @@ bool Verifier::ep_init(std::string& err) {
     auto region = [&](size_t bytes, void** h, void** a0, void** a1) {
         cudaSetDevice(d0);
         if (!mapped(bytes, h, a0)) { ok = false; return; }
+        if (d1 < 0) return;   // (the third owner only: this card's alias alone)
         cudaSetDevice(d1);
         if (cudaHostGetDevicePointer(a1, *h, 0) != cudaSuccess) { (void) cudaGetLastError(); ok = false; }
     };
@@ -3888,38 +4038,129 @@ bool Verifier::ep_init(std::string& err) {
     // the mapped error words: a timed-out wait writes its ring, the plan a 1; the host reads them after the window
     cudaSetDevice(d0);
     ok = mapped(64, (void**) &h_ep_err0_, (void**) &ep_err0_);
-    cudaSetDevice(d1);
-    ok = ok && mapped(64, (void**) &h_ep_err1_, (void**) &ep_err1_) &&
-         mapped(64, (void**) &h_ep_plan_err1_, (void**) &ep_plan_err1_);
+    if (d1 >= 0) {
+        cudaSetDevice(d1);
+        ok = ok && mapped(64, (void**) &h_ep_err1_, (void**) &ep_err1_) &&
+             mapped(64, (void**) &h_ep_plan_err1_, (void**) &ep_plan_err1_);
+    }
     if (!ok) { cudaSetDevice(prev_dev); err = "verify: expert parallel: the mapped error words failed"; return false; }
     // this card's epoch (device memory of card 0)
     cudaSetDevice(d0);
     ok = cudaMalloc((void**) &ep_ctr0_, 64) == cudaSuccess && cudaMemset(ep_ctr0_, 0, 64) == cudaSuccess;
     // the peer's stream, epoch and working buffers (device memory of card 1)
-    cudaSetDevice(d1);
+    if (d1 >= 0) cudaSetDevice(d1);
     cudaStream_t q1 = nullptr;
-    ok = ok && cudaStreamCreateWithFlags(&q1, cudaStreamNonBlocking) == cudaSuccess;
-    if (ok) {
+    ok = ok && (d1 < 0 || cudaStreamCreateWithFlags(&q1, cudaStreamNonBlocking) == cudaSuccess);
+    if (ok && d1 >= 0) {
         ep_q_ = q1;
         ok = cudaMalloc((void**) &ep_ctr1_, 64) == cudaSuccess && cudaMemset(ep_ctr1_, 0, 64) == cudaSuccess &&
              cudaMalloc((void**) &ep_plan1_, (size_t) 2 * ((size_t) plan_i32_ + 16) * 4) == cudaSuccess &&
              cudaMalloc((void**) &ep_in1_, 2 * ep_slot_bytes_) == cudaSuccess &&
              cudaMalloc((void**) &ep_rows1_, (size_t) MT * K * N * 4) == cudaSuccess &&
              cudaMalloc((void**) &ep_done1_, 64) == cudaSuccess && cudaMemset(ep_done1_, 0, 64) == cudaSuccess &&
-             cudaMalloc((void**) &ep_scratch1_, strata::kernels::native_expert_scratch_bytes(MT * K, g.n_ff)) == cudaSuccess;
+             cudaMalloc((void**) &ep_scratch1_, x3 ? (size_t) strata::kernels::exl3_moe_grouped_scratch_bytes(
+                                                         strata::kernels::cpu::expert_layout().exl3_desc, (int) (MT * K))
+                                                   : strata::kernels::native_expert_scratch_bytes(MT * K, g.n_ff)) == cudaSuccess;
     }
     cudaSetDevice(prev_dev);
     if (!ok) { err = "verify: expert parallel: device buffers failed"; return false; }
+    if (ep_cfg_.ti != nullptr) {   // the third owner's region in the shared mapping (ep_peer.hpp EpRegion: the same offsets)
+        const EpRegion rg = ep_region(g.n_layers, MTl, K, N);
+        if (ep_cfg_.ti->ep_dev() == nullptr || (uint64_t) ep_cfg_.ti->geom().ep_bytes < rg.total || rg.xq_off != ep_xq_off_ ||
+            rg.slot_bytes != ep_slot_bytes_) {
+            err = "verify: expert parallel: the third owner's region does not match this window's layout";
+            return false;
+        }
+        ti_dev_ = ep_cfg_.ti->ep_dev(); ti_host_ = ep_cfg_.ti->ep_host();
+        {   // this card's own alias of the shared mapping (HIP: a registered host range has a device pointer per card - the
+            // leader registered it with card 0 current; a layer split's later stage pushes and waits from its own card)
+            const OnDevice on_me(d0);
+            // (the alias of the registered range's START plus the region's offset: an interior pointer's alias is not
+            //  reliable for a cudaHostRegister'ed range on HIP - hyb3: card 1's pushes never reached the worker)
+            // hyb4: the start's alias + offset did not reach it either -> card != 0 registers a second view of the same pages
+            // with itself current (view_for_device) and pushes / waits through that
+            void* mine = nullptr;
+            uint8_t* const base_h = ep_cfg_.ti->map_host();
+            const uint64_t off = (uint64_t) (ti_host_ - base_h);
+            if (d0 != 0) {
+                uint8_t* h2 = nullptr, * dv2 = nullptr;
+                if (!ep_cfg_.ti->view_for_device(d0, &h2, &dv2, err)) return false;
+                mine = dv2 + off;
+                ti_host_ = h2 + off;   // (the host reads its flags through the same view)
+            } else if (cudaHostGetDevicePointer(&mine, base_h, 0) == cudaSuccess && mine != nullptr) {
+                mine = (uint8_t*) mine + off;
+            } else {
+                mine = nullptr;
+            }
+            if (mine == nullptr) {
+                (void) cudaGetLastError();
+                err = "verify: expert parallel: the third owner's mapping has no alias on this card";
+                return false;
+            }
+            if ((uint8_t*) mine != ti_dev_)
+                std::fprintf(stderr, "strata verify: expert parallel: the third owner's mapping, card %d's own alias %p (card 0's %p)\n", d0,
+                             mine, (void*) ti_dev_);
+            ti_dev_ = (uint8_t*) mine;
+        }
+        ti_inbox_ = rg.inbox; ti_inflag_ = rg.inflag; ti_rowsoff_ = rg.rows; ti_ret_ = rg.ret;
+        const OnDevice on0(d0);
+        if (cudaMalloc((void**) &ti_rows_, (size_t) MT * K * N * 4) != cudaSuccess) { err = "verify: expert parallel: third owner staging"; return false; }
+        {   // reachability probe: this card's kernel increments a spare word of the region (ring 0's line, word 8: no ring uses
+            // it), the host reads it back through its view - a card that cannot reach the worker's pages fails here, not mid-window
+            volatile uint32_t* hw = (volatile uint32_t*) (ti_host_ + ti_inflag_) + 8;
+            const uint32_t before = *hw;
+            cudaStream_t ps = nullptr;
+            bool pok = cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) == cudaSuccess;
+            if (pok) {
+                strata::kernels::ep_bump((uint32_t*) (ti_dev_ + ti_inflag_) + 8, ps);
+                pok = cudaStreamSynchronize(ps) == cudaSuccess;
+                cudaStreamDestroy(ps);
+            }
+            const uint32_t after = *hw;
+            std::fprintf(stderr, "strata verify: expert parallel: card %d -> the worker's region probe: %u -> %u (%s)\n", d0, before, after,
+                         pok && after == before + 1 ? "reached" : "NOT reached");
+            if (!pok || after != before + 1) { err = "verify: expert parallel: this card's writes do not reach the worker's region"; return false; }
+        }
+        std::fprintf(stderr, "strata verify: expert parallel: a third owner (another runtime's process) computes its experts too\n");
+    }
+    {   // the flusher (see verify.hpp): STRATA_EP_FLUSH_US=0 turns it off (diagnostic)
+        const char* fu = std::getenv("STRATA_EP_FLUSH_US");
+        const int us = fu != nullptr ? std::atoi(fu) : 50;
+        if (us > 0) {
+            ep_flush_stop_.store(false);
+            ep_flush_th_ = std::thread([this, us] {
+                while (!ep_flush_stop_.load(std::memory_order_acquire)) {
+                    if (ep_flush_on_.load(std::memory_order_acquire)) {
+                        if (ep_q_ != nullptr) {
+                            cudaSetDevice(ep_cfg_.device);
+                            (void) cudaStreamQuery(ep_q_);
+                        }
+                        cudaSetDevice(device_);
+                        (void) cudaStreamQuery(cs_);
+                        std::this_thread::sleep_for(std::chrono::microseconds(us));
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    }
+                }
+            });
+        }
+    }
     return true;
 }
 
 void Verifier::ep_free() {
     if (!ep_on()) return;
+    ep_flush_on_.store(false);
+    ep_flush_stop_.store(true);
+    if (ep_flush_th_.joinable()) ep_flush_th_.join();
     try {
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
-        for (int T = 0; T < 9; ++T)
+        for (int T = 0; T <= strata::kernels::kVerifyMaxT; ++T)
             if (ep_exec_[T] != nullptr) { cudaGraphExecDestroy(ep_exec_[T]); ep_exec_[T] = nullptr; }
+        for (auto& kv : ep_exec_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        ep_exec_bm_.clear();
         if (ep_q_ != nullptr) {
             cudaSetDevice(ep_cfg_.device);
             cudaStreamSynchronize(ep_q_);
@@ -3951,16 +4192,65 @@ void Verifier::ep_free() {
 bool Verifier::ep_check(std::string& err) {
     // the peer's last node (a flag store) may still be in flight when this card's window is done: it is the only
     // thing left on the peer's queue, so this wait is short
-    {
+    cudaError_t pe_sync = cudaSuccess;
+    if (ep_amd()) {
         const OnDevice on_peer(ep_cfg_.device);
-        cudaStreamSynchronize(ep_q_);
+        pe_sync = cudaStreamSynchronize(ep_q_);
+        if (pe_sync == cudaSuccess) pe_sync = cudaGetLastError();
     }
-    const uint32_t e0 = *(volatile uint32_t*) h_ep_err0_, e1 = *(volatile uint32_t*) h_ep_err1_,
-                   pe = *(volatile uint32_t*) h_ep_plan_err1_;
+    ep_flush_on_.store(false, std::memory_order_release);   // the window is done on both cards
+    if (static const bool st_on = std::getenv("STRATA_EP_STAMPS") != nullptr; st_on) {   // per-stage durations, own clocks
+        static double acc[16] = {}; static long long nacc[16] = {}; static int wins = 0;
+        auto rd = [](const void* line, int slot) { return ((volatile const unsigned long long*) ((const uint32_t*) line + 4))[slot]; };
+        auto add = [&](int k, unsigned long long a, unsigned long long b) {
+            if (a != 0 && b >= a && b - a < 50000000ull) { acc[k] += (double) (b - a) / 1e6; ++nacc[k]; }
+        };
+        const int rings = (int) (g_->n_layers * 2 + 1);
+        for (int r = 1; r <= rings; ++r) {
+            const uint8_t* c0 = (const uint8_t*) ep_inflag_ + (size_t) r * 64;
+            const uint8_t* c1 = (const uint8_t*) ep_ret_ + (size_t) r * 64;
+            add(0, rd(c0, 0), rd(c0, 1)); add(1, rd(c0, 1), rd(c0, 2)); add(2, rd(c0, 2), rd(c0, 3)); add(11, rd(c0, 2), rd(c0, 4)); add(12, rd(c0, 4), rd(c0, 3));
+            add(3, rd(c1, 0), rd(c1, 1)); add(4, rd(c1, 1), rd(c1, 2)); add(5, rd(c1, 2), rd(c1, 3)); add(6, rd(c1, 3), rd(c1, 4));
+            if (ti_host_ != nullptr) {
+                const uint8_t* c2 = ti_host_ + ti_ret_ + (size_t) r * 64;
+                add(7, rd(c2, 0), rd(c2, 1)); add(8, rd(c2, 1), rd(c2, 2)); add(9, rd(c2, 2), rd(c2, 3)); add(10, rd(c2, 3), rd(c2, 4));
+            }
+        }
+        if (++wins % 40 == 0) {
+            auto av = [&](int k) { return nacc[k] ? acc[k] / (double) nacc[k] : -1.0; };
+            std::fprintf(stderr, "strata verify: EP stamps (ms per layer-ring, %d windows): card0 push->own experts done %.4f, ->card1 rows in %.4f, "
+                                 "->Ti rows in %.4f (flag seen %.4f + DMA+copy %.4f) | card1 copy %.4f plan %.4f compute %.4f send %.4f | Ti copy %.4f plan %.4f compute %.4f send %.4f" "\n",
+                         wins, av(0), av(1), av(2), av(11), av(12), av(3), av(4), av(5), av(6), av(7), av(8), av(9), av(10));
+            for (int k = 0; k < 16; ++k) { acc[k] = 0; nacc[k] = 0; }
+        }
+    }
+    if (pe_sync != cudaSuccess) {   // a fault in the peer's graph (its kernels on its card) - not a silent flag timeout
+        err = std::string("verify: expert parallel: the peer's window failed on its card: ") + cudaGetErrorString(pe_sync);
+        return false;
+    }
+    const uint32_t e0 = *(volatile uint32_t*) h_ep_err0_, e1 = h_ep_err1_ != nullptr ? *(volatile uint32_t*) h_ep_err1_ : 0u,
+                   pe = h_ep_plan_err1_ != nullptr ? *(volatile uint32_t*) h_ep_plan_err1_ : 0u;
     if (e0 == 0 && e1 == 0 && pe == 0) return true;
     *(volatile uint32_t*) h_ep_err0_ = 0;
-    *(volatile uint32_t*) h_ep_err1_ = 0;
-    *(volatile uint32_t*) h_ep_plan_err1_ = 0;
+    if (h_ep_err1_ != nullptr) *(volatile uint32_t*) h_ep_err1_ = 0;
+    if (h_ep_plan_err1_ != nullptr) *(volatile uint32_t*) h_ep_plan_err1_ = 0;
+    {   // the protocol state as the host sees it: both epochs, and the push / return flag words of a few rings
+        uint32_t c0 = 0, c1 = 0;
+        { const OnDevice on0(device_); (void) cudaMemcpy(&c0, ep_ctr0_, 4, cudaMemcpyDeviceToHost); }
+        if (ep_amd()) { const OnDevice on1(ep_cfg_.device); (void) cudaMemcpy(&c1, ep_ctr1_, 4, cudaMemcpyDeviceToHost); }
+        (void) cudaGetLastError();
+        const auto in = [&](int r) { return ((volatile const uint32_t*) ep_inflag_)[(size_t) r * 16]; };
+        const auto rt = [&](int r) { return ((volatile const uint32_t*) ep_ret_)[(size_t) r * 16]; };
+        std::fprintf(stderr, "strata verify: expert parallel state: epoch card0 %u card1 %u; push flags r1 %u r2 %u r48 %u; "
+                             "return flags r1 %u r2 %u r48 %u; done word %s\n", c0, c1, in(1), in(2), in(48), rt(1), rt(2), rt(48),
+                     "(device)");
+        if (ti_host_ != nullptr) {   // the third owner's region as the host sees it
+            const auto tin = [&](int r) { return ((volatile const uint32_t*) (ti_host_ + ti_inflag_))[(size_t) r * 16]; };
+            const auto trt = [&](int r) { return ((volatile const uint32_t*) (ti_host_ + ti_ret_))[(size_t) r * 16]; };
+            std::fprintf(stderr, "strata verify: expert parallel state, third owner: push flags r1 %u r2 %u r48 %u; return flags r1 %u r2 %u r48 %u%s",
+                         tin(1), tin(2), tin(48), trt(1), trt(2), trt(48), "\n");
+        }
+    }
     char b[256];
     std::snprintf(b, sizeof b, "verify: expert parallel: %s (ring %u / %u, plan error %u)",
                   pe ? "the peer met an expert on neither card" : "a wait for the other card ran to its bound", e0, e1, pe);
@@ -3968,6 +4258,71 @@ bool Verifier::ep_check(std::string& err) {
     return false;
 }
 
+
+// C-EP-TRANSPORT, the EP-aware RAM complement: the all-resident EP graph publishes each step's ids (and rows, when the
+// CPU owns one of its entries) with ep_cpu_publish (seq = ring); the pool computes the CPU's entries into the mapped rows;
+// flag = ring + 1 releases the step's ep_copy_cpu_rows (flag 1 is the PLE rows', raised before this runs).
+bool Verifier::ep_cpu_serve_all(PoolMultiFn pool, void* user, int T, int G, std::string& err) {
+    const ModelGeometry& g = *g_;
+    const int64_t K = ss_->k;
+    const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    const int64_t steps = (le_ - lb_) * G;
+    volatile uint32_t* const seq = h_seq_;
+    for (int64_t k = 0; k < steps; ++k) {
+        const int64_t l = lb_ + k / G;
+        const int grp = (int) (k % G);
+        const uint32_t want = (uint32_t) (k + 1);
+        const Clock::time_point a = Clock::now();
+        auto last_flush = a;
+        uint32_t spins = 0;
+        while (*seq < want) {
+            strata_cpu_pause();
+            if ((++spins & 1023u) != 0) continue;
+            const auto now = Clock::now();
+            if (now - last_flush > std::chrono::microseconds(2000)) {   // flush WDDM and notice a dead graph
+                last_flush = now;
+                const cudaError_t q = cudaStreamQuery(cs_);
+                if (q != cudaErrorNotReady && *seq < want) {
+                    err = "verify: expert parallel: layer " + std::to_string(l) + " never published its CPU entries (" +
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                    return false;
+                }
+            }
+            if (now - a > std::chrono::seconds(20)) {
+                err = "verify: expert parallel: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                return false;
+            }
+        }
+        strata_load_fence();
+        const Clock::time_point b = Clock::now();
+        cur_layer_ = want - 1;
+        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
+        if (pool != nullptr)   // (the step's own doorbell slot)
+            pool(user, h_epx_ + (size_t) k * max_t_ * g.n_embd, h_epids_ + (size_t) k * max_t_ * K, n, K,
+                 h_ymiss_ + (size_t) tb * K * g.n_embd, l);
+        progress_tick();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+        *(volatile uint32_t*) h_flag_ = want + 1;
+        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+        ms_pool += ms_since(b);
+    }
+    return true;
+}
+
+bool Verifier::ep_launch_peer(cudaGraphExec_t ex, int T, int G, std::string& err) {
+    if (ar_off_ && !ep_amd()) return true;   // hybrid split EP: a doorbell-variant window (a loan in flight) has no EP layer
+    if (ex == nullptr && ep_amd()) { err = "verify: expert parallel: the peer's graph for this window was not captured"; return false; }
+    if (ep_cfg_.ti != nullptr && !ep_cfg_.ti->post_ep_window(T, G, err)) return false;   // the third owner's window
+    ep_flush_on_.store(true, std::memory_order_release);   // (the flusher: this window is in flight)
+    if (!ep_amd()) return true;   // (hybrid: the third owner is the only peer)
+    const OnDevice on_peer(ep_cfg_.device);
+    if (const cudaError_t le1 = cudaGraphLaunch(ex, ep_q_); le1 != cudaSuccess) {
+        err = std::string("verify: expert parallel: the peer's window launch: ") + cudaGetErrorString(le1);
+        return false;
+    }
+    return true;
+}
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
@@ -3980,7 +4335,7 @@ bool Verifier::capture(int T, std::string& err) {
         else
             (void) cudaGetLastError();
     }
-    if (ep_on() && ar_off_) {
+    if (ep_amd() && ar_off_) {   // (hybrid split EP, no in-process peer: the doorbell variant serves every non-resident pair)
         err = "verify: expert parallel: an expert is on neither card (a prompt loan, a shrink or a swap)";
         return false;
     }
@@ -3999,11 +4354,11 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     // expert parallelism: the peer's half of the window records into a graph of its own on its stream
     bool ep_recording = false;
-    if (ep_on()) {
+    if (ep_amd()) {
         const OnDevice on_peer(ep_cfg_.device);
         ep_recording = cudaStreamBeginCapture(ep_q_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
     }
-    if (ep_on() && !ep_recording) {
+    if (ep_amd() && !ep_recording) {
         cudaGraph_t drop = nullptr;
         cudaStreamEndCapture(cs_, &drop);
         if (drop) cudaGraphDestroy(drop);
@@ -4483,7 +4838,18 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     // expert parallelism: the peer's graph first - its first wait is for this card's layer 0
-    if (ep_on() && ep_exec_[T] != nullptr) cudaGraphLaunch(ep_exec_[T], ep_q_);
+    if (ep_on() && !ar_off_ && (ep_exec_[T] != nullptr || !ep_amd())) {   // (a peer launch that fails is said, not left to a 2M-spin bound per layer)
+            if (ep_cfg_.ti != nullptr) {   // the third owner runs its window (its graph waits for this card's pushes)
+                const int Gw = groups_[T] > 0 ? groups_[T] : 1;
+                if (!ep_cfg_.ti->post_ep_window(T, Gw, err)) return false;
+            }
+            ep_flush_on_.store(true, std::memory_order_release);   // (the flusher: this window is in flight)
+            const OnDevice on_peer(ep_amd() ? ep_cfg_.device : device_);
+            if (const cudaError_t le1 = ep_amd() ? cudaGraphLaunch(ep_exec_[T], ep_q_) : cudaSuccess; le1 != cudaSuccess) {
+                err = std::string("verify: expert parallel: the peer's window launch: ") + cudaGetErrorString(le1);
+                return false;
+            }
+        }
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -4651,7 +5017,63 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
         // expert parallelism: the peer's graph first - its first wait is for this card's layer 0
-        if (ep_on() && ep_exec_[T] != nullptr) cudaGraphLaunch(ep_exec_[T], ep_q_);
+        if (ep_on() && !ar_off_ && (ep_exec_[T] != nullptr || !ep_amd())) {   // (a peer launch that fails is said, not left to a 2M-spin bound per layer)
+            // STRATA_EP_WATCH=1 (diagnostic): a host thread watches the push / return flag words of every ring live (they are
+            // mapped host memory) for the first few windows and prints when each first changed - the two cards' real timeline
+            static std::atomic<int> ep_watch_n{0};
+            static const bool ep_watch = std::getenv("STRATA_EP_WATCH") != nullptr;
+            if (ep_watch && ep_watch_n.fetch_add(1) < 3) {
+                const volatile uint32_t* in = (const volatile uint32_t*) ep_inflag_;
+                const volatile uint32_t* rt = (const volatile uint32_t*) ep_ret_;
+                const int rings = (int) (le_ - lb_) * 2 + 1;
+                std::thread([in, rt, rings] {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::vector<uint32_t> in0(rings + 1), rt0(rings + 1);
+                    std::vector<double> tin(rings + 1, -1), trt(rings + 1, -1), tm1(rings + 1, -1), tm2(rings + 1, -1), tm3(rings + 1, -1);
+                    std::vector<uint32_t> m10(rings + 1), m20(rings + 1), m30(rings + 1);
+                    for (int r = 1; r <= rings; ++r) {
+                        in0[r] = in[(size_t) r * 16]; rt0[r] = rt[(size_t) r * 16];
+                        m10[r] = rt[(size_t) r * 16 + 1]; m20[r] = rt[(size_t) r * 16 + 2]; m30[r] = rt[(size_t) r * 16 + 3];
+                    }
+                    for (;;) {
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        bool all = true;
+                        for (int r = 1; r <= rings; ++r) {
+                            if (tin[r] < 0 && in[(size_t) r * 16] != in0[r]) tin[r] = ms;
+                            if (trt[r] < 0 && rt[(size_t) r * 16] != rt0[r]) trt[r] = ms;
+                            if (tm1[r] < 0 && rt[(size_t) r * 16 + 1] != m10[r]) tm1[r] = ms;
+                            if (tm2[r] < 0 && rt[(size_t) r * 16 + 2] != m20[r]) tm2[r] = ms;
+                            if (tm3[r] < 0 && rt[(size_t) r * 16 + 3] != m30[r]) tm3[r] = ms;
+                            all = all && (trt[r] >= 0 || r > rings / 2 + 1);
+                        }
+                        if (all || ms > 60000) break;
+                        std::this_thread::yield();
+                    }
+                    std::string s = "strata verify: EP watch (ms after the peer launch; per ring push / peer got it / planned / computed / return):";
+                    int first_bad = -1;
+                    for (int r = 1; r <= rings && first_bad < 0; ++r)
+                        if (trt[r] < 0 || trt[r] - tin[r] > 100.0) first_bad = r;
+                    for (int r = 1; r <= rings; ++r)
+                        if (r <= 8 || (first_bad > 0 && r >= first_bad - 2 && r <= first_bad + 2) || r == rings / 2) {
+                            char b[96];
+                            std::snprintf(b, sizeof b, " r%d %.2f/%.2f/%.2f/%.2f/%.2f", r, tin[r], tm1[r], tm3[r], tm2[r], trt[r]);
+                            s += b;
+                        }
+                    s += " (first slow or missing return: ring " + std::to_string(first_bad) + ")";
+                    std::fprintf(stderr, "%s\n", s.c_str());
+                }).detach();
+            }
+            if (ep_cfg_.ti != nullptr) {   // the third owner runs its window (its graph waits for this card's pushes)
+                const int Gw = groups_[T] > 0 ? groups_[T] : 1;
+                if (!ep_cfg_.ti->post_ep_window(T, Gw, err)) return false;
+            }
+            ep_flush_on_.store(true, std::memory_order_release);   // (the flusher: this window is in flight)
+            const OnDevice on_peer(ep_amd() ? ep_cfg_.device : device_);
+            if (const cudaError_t le1 = ep_amd() ? cudaGraphLaunch(ep_exec_[T], ep_q_) : cudaSuccess; le1 != cudaSuccess) {
+                err = std::string("verify: expert parallel: the peer's window launch: ") + cudaGetErrorString(le1);
+                return false;
+            }
+        }
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -4749,6 +5171,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             *flag = 1;
         }
+        if (ep_cpu_on() && !ep_cpu_serve_all(pool, user, T, G, err)) return false;   // the EP-aware RAM complement
     } else
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k / G;
@@ -4887,6 +5310,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!nl.join(err)) return false;
         nl.handed = true;
         ++windows;
+        if (hetero_ != nullptr && !hetero_->post_window(T, tokens, pos0, err)) return false;   // (P0 hetero, as below)
+        if (hetero_ != nullptr && !hetero_sync_check(hetero_, T, err)) return false;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -4947,6 +5372,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
+        // P0 hetero: the worker's layers run between this stage and the next (its graph waits for this hand-off's word)
+        if (hetero_ != nullptr && !hetero_->post_window(T, tokens, pos0, err)) return false;
+        if (hetero_ != nullptr && !hetero_sync_check(hetero_, T, err)) return false;
         if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
@@ -5003,6 +5431,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    // STRATA_HANDOFF_DUMP=<path> (diagnostic, off by default): a later stage's window input as it read it - the
+    // hand-off rows ([R][pending bo][inject], T rows), one record {int32 magic, T, floats per window, record, int64 pos0}
+    // per window - to compare a cross-runtime producer's hand-off with a same-runtime one on the same window
+    if (static const char* hd_path = std::getenv("STRATA_HANDOFF_DUMP"); hd_path != nullptr && lb_ > 0 && hand_in_ != nullptr && !batch_rec_) {
+        // (a P0 hetero worker shares the leader's working directory: its own file, <path>.worker)
+        static std::FILE* hf = std::fopen((std::string(hd_path) + (std::getenv("STRATA_HETERO_WORKER") != nullptr ? ".worker" : "")).c_str(), "wb");
+        static int32_t hrec = 0;
+        const size_t n = (size_t) T * (size_t) Verifier::handoff_floats(*g_);
+        std::vector<float> h(n);
+        if (hf != nullptr && cudaMemcpy(h.data(), hand_in_, n * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const int32_t hdr[4] = {0x46444E48 /*"HNDF"*/, T, (int32_t) n, hrec++};
+            const int64_t hpos = pos0;
+            std::fwrite(hdr, sizeof hdr, 1, hf);
+            std::fwrite(&hpos, sizeof hpos, 1, hf);
+            std::fwrite(h.data(), 4, n, hf);
+            std::fflush(hf);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
@@ -5393,6 +5841,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
+    if (hetero_ != nullptr && !hetero_->post_commit(n_keep, err)) return false;   // the worker's layers commit in order
     return next_ == nullptr || next_->commit(n_keep, err);
 }
 
@@ -5519,13 +5968,28 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
-    if (ep_on()) {   // expert parallelism: the peer's ring/epoch layout is per window size, batch rows are its own
-        err = "verify: expert parallel does not run batch windows";
+    // C6 EP: a batch window is one group (G = 1) of S rows with the solo window's ring layout; one window is in flight
+    // per verifier (batch_launch* refuse a busy stage), so the rings and epochs are never shared by two windows
+    if (ep_on() && (S > max_t_ || (ar_off_ && ep_amd()))) {
+        err = S > max_t_ ? "verify: expert parallel: a batch window wider than the peer's inbox"
+                         : "verify: expert parallel: an expert is on neither card (a prompt loan, a shrink or a swap)";
         return false;
     }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
+    }
+    bool ep_rec = false;
+    if (ep_amd()) {
+        const OnDevice on_peer(ep_cfg_.device);
+        ep_rec = cudaStreamBeginCapture(ep_q_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        if (!ep_rec) {
+            cudaGraph_t drop = nullptr;
+            { const OnDevice on0(device_); cudaStreamEndCapture(cs_, &drop); }
+            if (drop) cudaGraphDestroy(drop);
+            err = "verify: expert parallel: begin batch capture on the peer failed";
+            return false;
+        }
     }
     batch_rec_ = true;
     row_base_ = hbase;
@@ -5539,10 +6003,32 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     row_base_ = 0;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok || ce != cudaSuccess) {
+    cudaGraph_t graph1 = nullptr;
+    cudaError_t ce1 = cudaSuccess;
+    if (ep_rec) {
+        const OnDevice on_peer(ep_cfg_.device);
+        ce1 = cudaStreamEndCapture(ep_q_, &graph1);
+    }
+    if (!ok || ce != cudaSuccess || ce1 != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
-        err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
+        if (graph1) cudaGraphDestroy(graph1);
+        err = !ok ? rerr : ce != cudaSuccess ? std::string("verify: end batch capture: ") + cudaGetErrorString(ce)
+                                             : std::string("verify: expert parallel: end batch capture on the peer: ") + cudaGetErrorString(ce1);
         return false;
+    }
+    if (graph1 != nullptr) {
+        cudaGraphExec_t e1 = nullptr;
+        cudaError_t ie = cudaSuccess;
+        { const OnDevice on_peer(ep_cfg_.device); ie = cudaGraphInstantiate(&e1, graph1, nullptr, nullptr, 0); }
+        cudaGraphDestroy(graph1);
+        if (ie != cudaSuccess) {
+            cudaGraphDestroy(graph);
+            err = std::string("verify: expert parallel: instantiate the peer's batch window: ") + cudaGetErrorString(ie);
+            return false;
+        }
+        cudaGraphExec_t& old = ep_exec_bm_[bkey(rows, S, hbase)];
+        if (old != nullptr) { const OnDevice on_peer(ep_cfg_.device); cudaGraphExecDestroy(old); }
+        old = e1;
     }
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
@@ -5942,6 +6428,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
+    if (ep_on() && !ep_launch_peer(ep_exec_bm_[key], S, 1, err)) return false;
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -6432,6 +6919,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         for (int t = 0; t < S; ++t) pend_live_[(size_t) rows[t]] = 0;   // (the window runs them)
     }
     const auto tp1 = tpo ? tp.now() : tp0;
+    // C6 EP: the peer's graph (and the third owner's window) for this batch key first, as batch_launch* do (without it card 0
+    // waited at every layer for a card 1 that was never started: c6epc2 stalled at its first batch window)
+    if (ep_on() && !ep_launch_peer(ep_exec_bm_[bkey(rows, S, 0)], S, 1, err)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (tpo) { tp.add(tp.kRunPrep, tp0, tp1); tp.add(tp.kRunLaunch, tp1, tp.now()); }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -6454,9 +6944,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             strata_store_fence();
             *flag = 1;
         }
+        if (ep_cpu_on() && !ep_cpu_serve_all(pool, user, S, 1, err)) return false;   // the EP-aware RAM complement
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
+        if (ep_on() && !ep_check(err)) return false;   // C6 EP: the peers' waits and plans held
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
@@ -6848,6 +7340,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    if (ep_on() && !ep_launch_peer(ep_exec_bm_[bkey(rows, S, base)], S, 1, err)) return false;
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
         stage_commit_words(rows, S);
@@ -6874,7 +7367,8 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     // #646: an all-resident stage's graph raises no host doorbells (see run_slot_rows): nothing to serve per layer,
     // except the PLE flag, which the graph's first wait reads and only the host can raise (the same raise
     // run_slot_rows makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
-    if (ar_on() && ss_->ple.ready() && ple_stage()) {
+    // (EP-aware RAM complement: raised once - the CPU service below raises the flag past 1 and a later call must not lower it)
+    if (ar_on() && ss_->ple.ready() && ple_stage() && *(volatile uint32_t*) h_flag_ == 0u) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         *h_flag_ = 1;
@@ -6884,7 +7378,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         // began on can have finished and the next one been launched meanwhile, and batch_launch writes its rows
         // (stage_batch) before it resets b_k_, so a count that is the new window's comes with the new rows
         const int64_t k = b_k_.load(std::memory_order_acquire);
-        if (ar_on() || k >= b_steps_) break;
+        if ((ar_on() && !ep_cpu_on()) || k >= b_steps_) break;
         const uint32_t want = (uint32_t) (k + 1);
         if (*seq < want) return 0;
         const int S = last_t_;
@@ -6892,11 +7386,23 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (pool != nullptr) {
+            if (ep_cpu_on())   // the EP-aware RAM complement: the step's own doorbell slot
+                pool(user, h_epx_ + (size_t) k * max_t_ * g_->n_embd, h_epids_ + (size_t) k * max_t_ * ss_->k, S, ss_->k, h_ymiss_, lb_ + k);
+            else
+                pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        }
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+        if (ep_cpu_on()) {   // the EP-aware RAM complement: no plan, flag ring + 1
+            *(volatile uint32_t*) h_flag_ = want + 1;
+            ms_pool += ms_since(b);
+            ring_now();
+            b_k_.fetch_add(1, std::memory_order_release);
+            continue;
+        }
         if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -6921,7 +7427,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
     // The served count is read before the query and the ring count after it: a layer served in between rang first.
-    if (ext_serve_.load(std::memory_order_acquire) && !ar_on()) {
+    if (ext_serve_.load(std::memory_order_acquire) && (!ar_on() || ep_cpu_on())) {
         const int64_t k = b_k_.load(std::memory_order_acquire);
         if (k < b_steps_) {
             const auto now = Clock::now();
@@ -6973,6 +7479,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (ep_on() && !ep_check(err)) { b_running_ = false; return -1; }   // C6 EP: the peers' waits and plans held
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
@@ -7226,6 +7733,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         ms_host += ms_since(tp);
         return true;
     };
+    if (ep_cpu_on()) { err = "verify: expert parallel with CPU-owned experts does not run pipelined windows"; return -1; }
     if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
