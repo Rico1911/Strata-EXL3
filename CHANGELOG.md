@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0-alpha.1 ? proposed heterogeneous source prerelease
+
+- Includes the preceding Windows alpha correctness/portability changes.
+- Opt-in native HIP/CUDA hybrid layer split and stage-local expert parallelism, with a separate native CUDA worker and disjoint expert ownership.
+- Reuse the existing Strata prefill loans and native CUDA GEMM path for wide expert groups; preserve original EXL3 weights, MTP, NG6/PLE and INT8 KV.
+- Avoid duplicate cold-expert RAM copies (measured -5.23 GiB for the resident expert complement in the lab configuration).
+- Fresh 32K?128K prefill: +4.4% to +5.3% over the matched EXL3 dual baseline in the Cand54 ladder. Earlier Cand49 C6 aggregate +9.2%, steady decode about +0.8%. Separate workloads and versions; see [measurement data](bench/windows-hybrid/README.md).
+- Experimental transfer/grouped CUDA changes, additional working-set trim, AMD E17d and CPU PLE-hoist are not shipped here. Long-context quality and exact release-native validation remain open. No binary or model weights.
+
 ## v0.1.0-alpha.1 — proposed source prerelease
 
 Windows-first curated EXL3 basis; no model weights, installer or hardware-certified binary.

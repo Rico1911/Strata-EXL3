@@ -28,3 +28,7 @@ The reference list describes research and provenance, not a claim that every opt
 ## Explicit Apache-2.0 attribution
 
 The independent oracle in `engine/tests/exl3_ref/` is vendored from Radiance (Apache-2.0) and adapted for the local parity tests. Its code remains Apache-2.0; the license and NOTICE are under `licenses/Radiance/`. The original ExLlamaV3 MIT notice is also retained. Crucible reference notices are retained in `licenses/Crucible/` for relevant derived portions. Do not redistribute models under the repository's software license.
+
+## Heterogeneous integration candidate
+
+The existing Strata expert-parallel transport (including its HIP adaptation of upstream PR #1798), scheduler, expert-cache complement and prefill GEMM path are reused. The native Windows HIP/CUDA cross-process worker, ownership orchestration and mapping glue are project adaptations; the compute kernels remain from the cited engine/EXL3 base. Candidate snapshot: 0ca68d6c55276e2dfc469c9f35f609340c273d71. No private research history or other inference-engine code is imported by this candidate delta.

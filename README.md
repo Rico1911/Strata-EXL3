@@ -32,7 +32,23 @@ A separate creative SVG task asked for a capybara balancing on a unicycle while 
 - Measure decode, prefill, peak RAM/VRAM, PCIe traffic, concurrency and correctness separately.
 - Prefer small verified improvements, independent code review, and before/after measurements.
 
-The targets are **not** claims that all configurations already work. Full Windows C6/long-context model-quality acceptance and full MTP parity remain open. Three-owner native HIP/CUDA EP is a separate lab prototype: all 24,576 expert pairs have unique owners, with approximately +9% matched C1 decode in two paired tests and token parity; prefill remains slower and C6 EP is not yet implemented. Those mixed-GPU results are **not shipped in the basis source alpha**. This source preview is not a production installer or a supported binary release. See [CHANGELOG](CHANGELOG.md), [building](BUILDING-EXL3.md) and [release process](RELEASING.md).
+## Experimental mixed-GPU source candidate
+
+Hybrid layer split plus stage-local expert parallelism now has measured C6 and fresh 32K?128K prefill lab evidence. The two R9700s and CUDA worker compute actual expert work; each routed pair has one designated owner (GPU or host complement). The hybrid mode remains opt-in.
+
+**Measured fresh prefill:**
+
+| Fresh prompt | Dual tok/s | Hybrid tok/s | Change | Dual free GiB | Hybrid free GiB |
+|---|---:|---:|---:|---:|---:|
+| 32K | 2213 | 2324 | +5.0% | 21.4 | 17.0 |
+| 64K | 2533 | 2666 | +5.3% | 20.3 | 16.1 |
+| 96K | 2633 | 2751 | +4.4% | 19.2 | 15.0 |
+| 128K | 2549 | 2678 | +5.1% | 18.0 | 14.2 |
+
+Earlier short-context C6: 112.23 to 122.61 aggregate emitted tok/s (+9.25%); steady decode 167.01 to 168.39 (+0.83%). These are distinct metrics and separate candidate snapshots.
+
+[Sanitized measurement data, scope and limitations](bench/windows-hybrid/README.md). Long-context quality, simultaneous fully populated slots, and public native binaries are not certified. Source candidate only; see [CHANGELOG](CHANGELOG.md), [building](BUILDING-EXL3.md) and [release process](RELEASING.md).
+
 
 ## Where we started / references
 
