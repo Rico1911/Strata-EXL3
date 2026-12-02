@@ -1,9 +1,9 @@
-name: Source alpha release
+name: Source release
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version, e.g. v0.1.0-alpha.1'
+        description: 'Version, e.g. v0.2.1'
         required: true
         type: string
 permissions:
@@ -32,7 +32,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          [[ "$RELEASE_TAG" =~ ^v0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -43,11 +43,11 @@ jobs:
           git archive --format=zip --prefix="$base/" -o "$base.zip" HEAD
           sha256sum "$base.zip" > SHA256SUMS.txt
           {
-            echo "Source-only alpha. Commit: $GITHUB_SHA."
+            echo "Source-only release. Commit: $GITHUB_SHA."
             echo "Host regression passed. No GPU runtime or binary certification."
             echo
             cat CHANGELOG.md
           } > release-notes.md
           gh release create "$RELEASE_TAG" "$base.zip" SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease \
-            --title "Strata-EXL3-Windows $RELEASE_TAG (source alpha)" --notes-file release-notes.md
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Strata-EXL3-Windows $RELEASE_TAG (source only)" --notes-file release-notes.md

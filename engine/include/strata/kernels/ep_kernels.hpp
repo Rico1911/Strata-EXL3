@@ -15,6 +15,9 @@ namespace strata::kernels {
 
 /// *ctr += 1: the first node of each card's window graph, so the flags this window raises carry a new epoch.
 void ep_bump(uint32_t* ctr, void* stream);
+/// STRATA_EP_STAMPS (diagnostic): this device's clock in ns into 64-bit slot `slot` (0..5) of a 64-byte ring line,
+/// words 4.. (word 0 is the flag, 1..3 the watch marks).  Durations are only ever taken within one device's clock.
+void ep_stamp(uint32_t* line, int slot, void* stream);
 /// Copy the routed ids and q8_1 rows into the peer's inbox and raise its flag to *ctr.  peer_ids, peer_xq and
 /// peer_flag are the peer's memory as this card's kernels address it (a host-mapped region).
 void ep_push(const int32_t* ids, int n_ids, const uint8_t* xq, size_t xq_bytes, int32_t* peer_ids, uint8_t* peer_xq,
@@ -36,6 +39,15 @@ void ep_copy_peer_rows(float* dst, const float* src, const int32_t* ids, const i
 /// Copy `bytes` read past this card's caches, for data the other card wrote into this card's memory.  `bytes` is a
 /// multiple of 4; both pointers are 4-byte aligned.
 void ep_copy_uncached(void* dst, const void* src, size_t bytes, void* stream);
+/// C-EP-TRANSPORT, the EP-aware RAM complement (the CPU as the fourth owner of an EP window): the window's ids into
+/// `ids_out` and, when one of them is the CPU's (`res0[e] < 0 && notcpu[e] < 0`), the `n` floats of x into `x_out` (mapped
+/// host memory the pool reads), then *seq = ring (stored).  k <= 1024 entries.
+void ep_cpu_publish(const float* x, const int32_t* ids, const int32_t* res0, const int32_t* notcpu, int n_expert, int64_t n,
+                    int64_t k, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring, void* stream);
+/// ... and the CPU's rows (mapped `src`, read past the caches) into `dst` at exactly the CPU's entries, each such entry's
+/// block first waiting for *flag >= want (the host's service of the step); a step with no CPU entry does not wait.
+void ep_copy_cpu_rows(float* dst, const float* src, const int32_t* ids, const int32_t* res0, const int32_t* notcpu,
+                      int n_expert, int n, int64_t row, const uint32_t* flag, uint32_t want, void* stream);
 
 /// resident_plan for one card of the pair.  An entry belongs to card 0 when its expert is resident there (`res0`),
 /// else to card 1 (`res1`); an expert on neither is a plan error.  Role 1 is card 0, role 2 card 1: each plans only

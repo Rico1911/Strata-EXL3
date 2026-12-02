@@ -100,6 +100,21 @@ __global__ void ep_copy_uncached_kernel(uint32_t* __restrict__ dst, const volati
 
 }  // namespace
 
+__global__ void ep_stamp_kernel(volatile unsigned long long* dst) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    unsigned long long t;
+#if defined(__HIPCC__)
+    t = wall_clock64() * 10ull;   // 100 MHz on gfx1201 (measured, both R9700)
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    __threadfence_system();
+    *dst = t;
+    __threadfence_system();
+}
+void ep_stamp(uint32_t* line, int slot, void* stream) {
+    ep_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>((volatile unsigned long long*) (line + 4) + slot);
+}
 void ep_bump(uint32_t* ctr, void* stream) {
     ep_bump_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ctr);
     check("ep_bump");
@@ -159,6 +174,66 @@ void ep_copy_uncached(void* dst, const void* src, size_t bytes, void* stream) {
     ep_copy_uncached_kernel<<<(unsigned) groups, 256, 0, (cudaStream_t) stream>>>((uint32_t*) dst,
                                                                                   (const volatile uint32_t*) src, words);
     check("ep_copy_uncached");
+}
+
+// C-EP-TRANSPORT, the EP-aware RAM complement: the CPU is the fourth owner of an EP window (the coldest pairs, on no GPU).
+// An entry is the CPU's when card 0 does not hold it now (res0 < 0) and the placement gave it to the CPU (notcpu < 0).
+__global__ void ep_cpu_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                      const int32_t* __restrict__ res0, const int32_t* __restrict__ notcpu, int n_expert,
+                                      int n, int k, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring) {
+    int any = 0;
+    if ((int) threadIdx.x < k) {
+        const int32_t id = ids[threadIdx.x];
+        ids_out[threadIdx.x] = id;
+        if (id >= 0 && id < n_expert && res0[id] < 0 && notcpu[id] < 0) any = 1;
+    }
+    if (__syncthreads_or(any))
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile uint32_t*) seq = ring;   // stored, not incremented: the ring is the step's own number
+        __threadfence_system();
+    }
+}
+
+__global__ void ep_copy_cpu_rows_kernel(float4* __restrict__ dst, const volatile float4* __restrict__ src,
+                                        const int32_t* __restrict__ ids, const int32_t* __restrict__ res0,
+                                        const int32_t* __restrict__ notcpu, int n_expert, int64_t row4,
+                                        const volatile uint32_t* flag, uint32_t want) {
+    const int r = blockIdx.x;
+    const int32_t e = ids[r];
+    if (!(e >= 0 && e < n_expert && res0[e] < 0 && notcpu[e] < 0)) return;   // a GPU owner's entry: its row is in place
+    // only a CPU entry waits for the host (a step with none costs this one launch, no round trip)
+    if (threadIdx.x == 0 && flag != nullptr)   // (null: rows already on this card, no host to wait for)
+        while (*flag < want) strata_spin_pause();   // (unsigned: release_gpu_waits raises it to UINT32_MAX)
+    __syncthreads();
+    __threadfence_system();
+    float4* d = dst + (int64_t) r * row4;
+    const volatile float4* s = src + (int64_t) r * row4;
+    for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(s)[i];
+}
+
+void ep_cpu_publish(const float* x, const int32_t* ids, const int32_t* res0, const int32_t* notcpu, int n_expert, int64_t n,
+                    int64_t k, float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "ep_cpu_publish: k too large\n"); std::exit(1); }
+    ep_cpu_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, res0, notcpu, n_expert, (int) n, (int) k, x_out,
+                                                                ids_out, seq, ring);
+    check("ep_cpu_publish");
+}
+
+void ep_copy_cpu_rows(float* dst, const float* src, const int32_t* ids, const int32_t* res0, const int32_t* notcpu,
+                      int n_expert, int n, int64_t row, const uint32_t* flag, uint32_t want, void* stream) {
+    if (n <= 0) return;
+    if ((row & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "ep_copy_cpu_rows: row must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    ep_copy_cpu_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, ids,
+                                                                             res0, notcpu, n_expert, row / 4,
+                                                                             (const volatile uint32_t*) flag, want);
+    check("ep_copy_cpu_rows");
 }
 
 }  // namespace strata::kernels

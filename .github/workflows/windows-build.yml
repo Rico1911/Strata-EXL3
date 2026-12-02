@@ -1,6 +1,8 @@
 name: Windows native compile candidates
 on:
   workflow_dispatch:
+  push:
+    branches: ["release/**"]
   pull_request:
     branches: [main]
 permissions:

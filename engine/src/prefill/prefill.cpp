@@ -2,6 +2,8 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/hetero_stage.hpp"
+#include "strata/core/ep_peer.hpp"   // hybrid split EP: the prompt area
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -1707,6 +1709,7 @@ struct Prefill::Impl {
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
+    bool hand_borrowed[2] = {};
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     cudaEvent_t hand_done[2] = {};
@@ -1846,7 +1849,7 @@ void Prefill::release() {
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
+        if (impl_->hand[b] && !impl_->hand_borrowed[b]) cudaFreeHost(impl_->hand[b]);
         if (impl_->hand_done[b]) cudaEventDestroy(impl_->hand_done[b]);
         for (cudaEvent_t& e : impl_->hand_ev[b])
             if (e) cudaEventDestroy(e);
@@ -2367,6 +2370,40 @@ struct X3cCtx {
 };
 X3cCtx g_x3c[2];
 std::mutex g_x3c_mu;
+// C-EP-TRANSPORT owner prefill (set_ep_owner_prefill): card dev1's resident experts computed on dev1
+struct EpOwnerPf {
+    bool on = false;
+    int dev = -1;
+    const int32_t* h_res1 = nullptr;                  // [L * NE] slot on dev1 or -1
+    const strata::core::ExpertCache* cache1 = nullptr;
+    int64_t L = 0, NE = 0, N = 0, K = 0, FF = 0, max_tokens = 0, max_rows = 0;
+    cudaStream_t s1 = nullptr;
+    uint16_t* xh = nullptr; uint16_t* xd0 = nullptr;  // pinned mapped: the gathered fp16 token rows (this GPU writes)
+    int32_t* tok_h = nullptr; const int32_t* tok_d0 = nullptr;
+    float* yh = nullptr;                              // pinned: dev1's unweighted f32 rows
+    int32_t* rt_h = nullptr;                          // pinned: row -> compact token
+    uint16_t* x1 = nullptr; uint16_t* xr1 = nullptr; uint16_t* hr1 = nullptr; float* y1 = nullptr; int32_t* rt1 = nullptr;   // dev1
+    cudaEvent_t ev = nullptr;
+    core::HeteroStage* ti = nullptr;                  // hybrid split EP: the owner is the CUDA worker (remote)
+    int stage_dev = -1;                               // ... for the prompt chunks of this card's stage
+    uint8_t* pf_h = nullptr;                          // ... the mapping's prompt area (host view)
+    core::EpPfLayout pl{};
+    float* dm_tail = nullptr;                         // ... the chunk-layer's Dm tail (this card's memory)
+    std::atomic<uint64_t> batches{0};                 // ... commands sent
+    bool owns(int64_t l, int32_t e) const { return on && h_res1[(size_t) (l * NE + e)] >= 0; }
+};
+EpOwnerPf g_epo;
+std::mutex g_epo_mu;
+struct EpoStats {
+    std::atomic<uint64_t> layers{0}, experts{0}, rows{0}, wait_us{0}, thread_us{0}, kern_us{0}, xbytes{0}, ybytes{0};
+    ~EpoStats() {
+        if (layers.load())
+            std::fprintf(stderr, "strata prefill: EP owner card: %llu layer-chunks, %llu experts, %llu rows computed on the owner; its thread %.1f ms "
+                                 "(compute %.1f ms), this GPU waited %.1f ms; x %.2f GB out, y %.2f GB in\n",
+                         (unsigned long long) layers.load(), (unsigned long long) experts.load(), (unsigned long long) rows.load(),
+                         thread_us.load() / 1000.0, kern_us.load() / 1000.0, wait_us.load() / 1000.0, xbytes.load() / 1e9, ybytes.load() / 1e9);
+    }
+} g_epo_stats;
 struct X3cStats {
     std::atomic<uint64_t> layers{0}, experts{0}, rows{0}, wait_us{0}, kern_us{0}, thread_us{0}, over{0};
     std::atomic<uint64_t> ev_us{0}, meta_us{0}, call_us{0}, h2d_us{0}, d2h_us{0}, worker_us{0}, xbytes{0}, ybytes{0};
@@ -2570,12 +2607,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     cudaGetDevice(&m.device);
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr || hetero_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
+    for (int b = 0; next_ != nullptr && hetero_ != nullptr && b < 2; ++b) {   // P0 hetero: borrowed mapping inputs
+        m.hand[b] = hetero_->pin_host(b);
+        m.hand_borrowed[b] = m.hand[b] != nullptr;
+    }
     for (int b = 0; next_ != nullptr && b < 2; ++b)
         if (!m.hand[b] && cudaHostAlloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "prefill: the layer split's hand-off buffers";
@@ -4773,6 +4814,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_EXL3_CUDA_PF=1: the NVIDIA card's experts leave this chunk's stream; their layers' rows go to the card
         X3cCtx* const x3c = (x3c_pf_on() && lay0.exl3 && x3_lean() && !m.pp) ? x3c_ctx() : nullptr;
         const bool x3c_chunk = x3c != nullptr && T <= x3c->b.max_tokens && T <= x3c->b.max_rows;
+        // C-EP-TRANSPORT owner prefill: card dev1's experts are computed there (not streamed here) for a chunk that fits its buffers
+        // (one chunk at a time holds the owner's buffers - a second prefill (STRATA_DP_PREFILL) streams as before - and never
+        // a prefill that itself runs on the owner card)
+        int x3e_cur = -1;
+        cudaGetDevice(&x3e_cur);
+        std::unique_lock<std::mutex> x3e_lk;
+        if (g_epo.on && !x3c_chunk && lay0.exl3 && x3_lean() && !m.pp && T <= g_epo.max_tokens && x3e_cur != g_epo.dev &&
+            (g_epo.ti == nullptr || x3e_cur == g_epo.stage_dev))
+            x3e_lk = std::unique_lock<std::mutex>(g_epo_mu, std::try_to_lock);
+        const bool x3e_chunk = x3e_lk.owns_lock();
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -4839,6 +4890,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
                     if (x3c_chunk && strata::core::exl3_cuda_tier_slot(l, e) >= 0) continue;   // computed on the NVIDIA card
+                    if (x3e_chunk && g_epo.owns(l, e)) continue;                               // computed on their owner card
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -5922,6 +5974,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     std::vector<uint16_t> x3c_big;               // (a layer over the card's rows a call: its rows, gathered here)
                     double x3c_kern = 0;
                     std::future<bool> x3c_fut;
+                    std::future<bool> x3e_fut;                  // C-EP-TRANSPORT owner prefill
+                    bool x3e_now = false;
+                    int x3e_groups = 0;
+                    double x3e_kern = 0;
                     bool cpu_x_async = false;
                     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0, cpu_at = 0;   // cpu_at: the CPU's first row of Dm
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
@@ -6067,7 +6123,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty() &&
+                                         !x3e_chunk;   // (EP owner prefill: the owner's block takes Dm's tail, the CPU block's place)
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -6221,6 +6278,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
                                     continue;
                                 if (peer_takes(e)) continue;
+                                if (x3e_chunk && g_epo.owns(l, e)) continue;   // (its owner card computes it)
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
@@ -6260,6 +6318,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ++x3c_groups;
                             }
                             x3c_now = rows_cpu > 0;
+                        }
+                        if (x3e_chunk && lay.exl3 && rows_cpu == 0 && on_cpu.empty()) {
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                const int32_t c = m.cnt[(size_t) e];
+                                if (c == 0 || !g_epo.owns(l, e)) continue;
+                                if (on_cpu.empty()) on_cpu.assign((size_t) m.g->n_expert, 0);
+                                on_cpu[(size_t) e] = 1;
+                                rows_cpu += c;
+                                ++x3e_groups;
+                            }
+                            x3e_now = rows_cpu > 0;
                         }
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
                         std::vector<char> on_peer;
@@ -6452,6 +6521,101 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             });
                         }
+                        if (x3e_now) {   // C-EP-TRANSPORT owner prefill: dev1 computes its experts' rows [cpu_at, T*K) of Dm
+                            std::vector<int32_t> xe;
+                            xe.reserve((size_t) x3e_groups);
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) if (on_cpu[(size_t) e]) xe.push_back(e);
+                            std::vector<int32_t> tmap((size_t) T, -1);
+                            int32_t nc = 0;
+                            for (int64_t p = cpu_at; p < T * K; ++p) {
+                                const int32_t t = src_h[(size_t) p];
+                                if (tmap[(size_t) t] < 0) { tmap[(size_t) t] = nc; g_epo.tok_h[nc++] = t; }
+                            }
+                            for (int64_t r = 0; r < rows_cpu; ++r) g_epo.rt_h[r] = tmap[(size_t) src_h[(size_t) (cpu_at + r)]];
+                            gather_rows_f16(g_epo.xd0, m.mixed_h, g_epo.tok_d0, nc, m.cs);
+                            cudaEventRecord(g_epo.ev, m.cs);
+                            g_epo.dm_tail = m.Dm + (size_t) cpu_at * N;   // (hybrid: the remote owner's thread writes its rows here)
+                            const int32_t* cntp = m.cnt.data();
+                            const int32_t* offp = m.off.data();
+                            const int64_t r0 = cpu_at, rows_all = rows_cpu;
+                            const strata::core::Exl3ExpertDesc dsc = lay.exl3_desc;
+                            x3e_fut = std::async(std::launch::async, [xe = std::move(xe), nc, cntp, offp, r0, rows_all, l, dsc, &x3e_kern]() -> bool {
+                                const auto t0 = std::chrono::steady_clock::now();
+                                if (cudaEventSynchronize(g_epo.ev) != cudaSuccess) return false;
+                                if (g_epo.ti != nullptr) {   // hybrid split EP: the CUDA worker computes them on its own cache
+                                    // in batches of whole experts of up to max_rows rows (the mapping's row area); each batch's
+                                    // unweighted rows go straight into Dm's tail [r0 + its first row, ...) on this card's stream
+                                    auto* h = (core::EpPfHdr*) (g_epo.pf_h + g_epo.pl.hdr);
+                                    int32_t* ex = (int32_t*) (g_epo.pf_h + g_epo.pl.exps);
+                                    int32_t* of = (int32_t*) (g_epo.pf_h + g_epo.pl.offs);
+                                    int32_t* cn = (int32_t*) (g_epo.pf_h + g_epo.pl.cnts);
+                                    int32_t* rtm = (int32_t*) (g_epo.pf_h + g_epo.pl.rt);
+                                    const float* ym = (const float*) (g_epo.pf_h + g_epo.pl.y);
+                                    const auto tk = std::chrono::steady_clock::now();
+                                    bool ok = cudaSetDevice(g_epo.stage_dev) == cudaSuccess;
+                                    std::string e2;
+                                    for (size_t i = 0; ok && i < xe.size();) {
+                                        const int64_t b0 = offp[xe[i]] - r0;   // the batch's first row (rows are expert-contiguous)
+                                        int64_t br = 0;
+                                        size_t n = 0;
+                                        for (; i < xe.size() && (n == 0 || br + cntp[xe[i]] <= g_epo.max_rows); ++i, ++n) {
+                                            ex[n] = xe[i];
+                                            of[n] = (int32_t) (offp[xe[i]] - r0 - b0);
+                                            cn[n] = cntp[xe[i]];
+                                            br += cntp[xe[i]];
+                                        }
+                                        if (br > g_epo.max_rows) { e2 = "an expert has more rows than the prompt area holds"; ok = false; break; }
+                                        std::memcpy(rtm, g_epo.rt_h + b0, (size_t) br * 4);
+                                        h->layer = l; h->n_tokens = nc; h->n_rows = br; h->n_exp = (int64_t) n;
+                                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                                        uint32_t seq = 0;
+                                        ok = g_epo.ti->post_ep_prefill(seq, e2) && g_epo.ti->wait_for(seq, e2) &&
+                                             cudaMemcpyAsync(g_epo.dm_tail + (size_t) b0 * g_epo.N, ym, (size_t) br * g_epo.N * 4,
+                                                             cudaMemcpyHostToDevice, g_epo.s1) == cudaSuccess &&
+                                             cudaStreamSynchronize(g_epo.s1) == cudaSuccess;   // (the area is reused by the next batch)
+                                        ++g_epo.batches;
+                                    }
+                                    if (!ok) std::fprintf(stderr, "strata prefill: the CUDA worker's prompt share failed: %s\n", e2.c_str());
+                                    auto us = [](std::chrono::steady_clock::time_point a) {
+                                        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a).count(); };
+                                    g_epo_stats.kern_us += us(tk);
+                                    x3e_kern = us(tk) / 1000.0;
+                                    g_epo_stats.thread_us += us(t0);
+                                    g_epo_stats.xbytes += (uint64_t) nc * g_epo.N * 2;
+                                    g_epo_stats.ybytes += (uint64_t) rows_all * g_epo.N * 4;
+                                    return ok;
+                                }
+                                if (cudaSetDevice(g_epo.dev) != cudaSuccess) return false;
+                                const int64_t Nn = g_epo.N;
+                                bool ok = cudaMemcpyAsync(g_epo.x1, g_epo.xh, (size_t) nc * Nn * 2, cudaMemcpyHostToDevice, g_epo.s1) == cudaSuccess &&
+                                          cudaMemcpyAsync(g_epo.rt1, g_epo.rt_h, (size_t) rows_all * 4, cudaMemcpyHostToDevice, g_epo.s1) == cudaSuccess;
+                                const auto tk = std::chrono::steady_clock::now();
+                                const int gmax = std::min(64, strata::kernels::exl3_prefill_group_max());
+                                for (size_t i = 0; ok && i < xe.size();) {
+                                    const uint8_t* bl[64];
+                                    int oo[64], nn[64], n = 0;
+                                    for (; i < xe.size() && n < gmax; ++i) {
+                                        const int32_t e = xe[i];
+                                        const int32_t sl = g_epo.h_res1[(size_t) (l * g_epo.NE + e)];
+                                        bl[n] = g_epo.cache1->device_slot(sl);
+                                        oo[n] = (int) (offp[e] - r0);
+                                        nn[n] = cntp[e];
+                                        ++n;
+                                    }
+                                    ok = strata::kernels::exl3_moe_prefill_group(bl, oo, nn, n, dsc, g_epo.x1, g_epo.xr1, g_epo.hr1, g_epo.y1, g_epo.s1, g_epo.rt1);
+                                }
+                                ok = ok && cudaMemcpyAsync(g_epo.yh, g_epo.y1, (size_t) rows_all * Nn * 4, cudaMemcpyDeviceToHost, g_epo.s1) == cudaSuccess &&
+                                     cudaStreamSynchronize(g_epo.s1) == cudaSuccess;
+                                auto us = [](std::chrono::steady_clock::time_point a) {
+                                    return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a).count(); };
+                                g_epo_stats.kern_us += us(tk);
+                                x3e_kern = us(tk) / 1000.0;
+                                g_epo_stats.thread_us += us(t0);
+                                g_epo_stats.xbytes += (uint64_t) nc * Nn * 2;
+                                g_epo_stats.ybytes += (uint64_t) rows_all * Nn * 4;
+                                return ok;
+                            });
+                        }
                         // Diagnostics: STRATA_DUMP_MOE_INPUT=path, STRATA_DUMP_MOE_LAYER=l - the first chunk's MoE input
                         // of layer l ({T, N, K} int64, T x N floats, T x K expert ids) for testing products on real rows
                         static const char* dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
@@ -6480,7 +6644,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         n_order = order.size();
                         // set_cpu_pool: the CPU's experts on a thread while this one streams and runs the GPU's; their
                         // unweighted rows land in Dm's row order, so the combine weights them as any other row
-                        if (rows_cpu > 0 && !x3c_now) {
+                        if (rows_cpu > 0 && !x3c_now && !x3e_now) {
                             const size_t want = (size_t) rows_cpu * N;
                             if (m.cpu_rows_n < want) {
                                 cpu_cold = true;
@@ -7945,6 +8109,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata prefill: NVIDIA share layer %lld: T %lld, %d experts, %lld rows, card %.2f ms, waited %.2f ms\n",
                                          (long long) l, (long long) T, x3c_groups, (long long) rows_cpu, x3c_kern, wus / 1000.0);
                     }
+                    if (x3e_fut.valid()) {   // C-EP-TRANSPORT owner prefill: dev1's unweighted f32 rows into Dm's tail
+                        const auto tw = std::chrono::steady_clock::now();
+                        const bool ok = x3e_fut.get();
+                        g_epo_stats.wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw).count();
+                        if (!ok) { err = "prefill: the EP owner card's expert share failed"; return false; }
+                        if (g_epo.ti == nullptr &&   // (hybrid: the worker's rows are in Dm already, batch by batch)
+                            cudaMemcpyAsync(m.Dm + (size_t) cpu_at * N, g_epo.yh, (size_t) rows_cpu * N * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                            err = "prefill: the EP owner card's rows could not be copied";
+                            return false;
+                        }
+                        ++g_epo_stats.layers;
+                        g_epo_stats.experts += (uint64_t) x3e_groups;
+                        g_epo_stats.rows += (uint64_t) rows_cpu;
+                    }
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
@@ -8109,9 +8287,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
-            const int hp = m.hand_pieces;
+            const int hp = hetero_ != nullptr ? 0 : m.hand_pieces;   // (P0 hetero: the plain copy into the mapping)
             bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+            if (hp == 0 && hetero_ == nullptr && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
                 int can01 = 0, can10 = 0;
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
@@ -8157,6 +8335,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
+            if (hetero_ != nullptr) {   // P0 hetero: the worker's layers read these rows and write theirs before `next` reads
+                if (!hetero_->post_prefill((int) T, p0, hand_buf_, err) || !hetero_->wait_done(err, 600000)) return false;
+                h = hetero_->pout_host(hand_buf_);
+            }
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
             next_err_.clear();
@@ -8193,6 +8375,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             });
             hand_buf_ ^= 1;
             continue;   // the last stage reports the chunk (on_chunk)
+        }
+        if (hetero_ != nullptr && stage_le_ < m.g->n_layers) {   // P0 hetero worker: the chunk's residual to the mapping
+            if (cudaMemcpyAsync(hetero_->pout_host(hetero_buf_), m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the hetero worker's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            continue;
         }
         if (i8_count_on()) {   // STRATA_I8_COUNT=1: this chunk's entries by path (the counters restart for the next chunk)
             I8Count& c = i8_count();
@@ -10411,4 +10601,194 @@ bool Prefill::run_dp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
     return true;
 }
 
+}  // namespace strata::prefill
+
+namespace strata::prefill {
+bool Prefill::run_hetero_chunk(int64_t T, int64_t pos0, int buf, std::string& err) {
+    if (hetero_ == nullptr || T < 1) { err = "prefill: run_hetero_chunk without a hetero worker"; return false; }
+    hand_in_ = hetero_->pin_host(buf);
+    hetero_buf_ = buf & 1;
+    single_chunk_ = true;
+    pipe_chunked_ = false;
+    hand_ev_ = nullptr;
+    hand_pieces_ = 0;
+    std::vector<int64_t> tokens((size_t) T, 0);   // (a middle stage embeds nothing: its input is the hand-off)
+    return run_impl(tokens.data(), T, pos0, err);
+}
+bool set_ep_ti_prefill(core::HeteroStage* ti, int stage_dev, const int32_t* h_res2, int64_t n_layers, int64_t n_expert,
+                       int64_t n_embd, int64_t k, int64_t max_tokens, int64_t max_rows, uint64_t pf_base, std::string& err) {
+    if (ti == nullptr || h_res2 == nullptr || max_tokens < 1) { err = "EP worker prefill: no worker"; return false; }
+    EpOwnerPf& o = g_epo;
+    uint8_t* h2 = nullptr, * d2 = nullptr;
+    if (!ti->view_for_device(stage_dev, &h2, &d2, err)) return false;   // (the stage card's own registration of the mapping)
+    const uint64_t ep_off = (uint64_t) (ti->ep_host() - ti->map_host());
+    max_rows = std::max(max_rows, max_tokens);   // (one expert's rows <= the chunk's tokens: a batch always fits)
+    o.pl = core::ep_pf_layout(pf_base, max_tokens, max_rows, n_embd, n_expert);
+    if ((uint64_t) ti->geom().ep_bytes < o.pl.total) { err = "EP worker prefill: the mapping has no prompt area"; return false; }
+    o.ti = ti; o.stage_dev = stage_dev; o.dev = -2;   // (dev: no in-process owner card)
+    o.h_res1 = h_res2; o.cache1 = nullptr;
+    o.L = n_layers; o.NE = n_expert; o.N = n_embd; o.K = k;
+    o.max_tokens = max_tokens; o.max_rows = max_rows;
+    o.pf_h = h2 + ep_off;
+    o.xh = (uint16_t*) (o.pf_h + o.pl.x);
+    o.xd0 = (uint16_t*) (d2 + ep_off + o.pl.x);   // the gather writes the rows straight into the mapping
+    o.yh = (float*) (o.pf_h + o.pl.y);             // the worker's rows, copied host->device into Dm from here
+    auto* hd = (core::EpPfHdr*) (o.pf_h + o.pl.hdr);
+    hd->max_tokens = max_tokens; hd->max_rows = o.max_rows; hd->n_embd = n_embd; hd->n_expert = n_expert;
+    void* td = nullptr;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(stage_dev);
+    const bool ok = cudaHostAlloc((void**) &o.tok_h, (size_t) o.max_tokens * 4, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&td, o.tok_h, 0) == cudaSuccess &&
+                    cudaHostAlloc((void**) &o.rt_h, (size_t) o.max_tokens * k * 4, cudaHostAllocPortable) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&o.s1, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&o.ev, cudaEventDisableTiming) == cudaSuccess;
+    cudaSetDevice(prev);
+    if (!ok) { (void) cudaGetLastError(); err = "EP worker prefill: buffers"; return false; }
+    o.tok_d0 = (const int32_t*) td;
+    o.on = true;
+    std::fprintf(stderr, "strata prefill: hybrid split EP: the CUDA worker computes its own experts for card %d's prompt chunks of "
+                         "up to %lld tokens, %lld rows a command (prompt area %.1f MiB of the mapping)\n", stage_dev,
+                 (long long) max_tokens, (long long) max_rows, (o.pl.total - pf_base) / 1048576.0);
+    return true;
+}
+
+bool ep_ti_prefill_serve(uint8_t* ep_host, uint8_t* ep_dev, uint64_t pf_base, const core::ExpertCache& cache, std::string& err) {
+    const uint64_t hdr_off = (pf_base + 4095) / 4096 * 4096;
+    core::EpPfHdr h;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::memcpy(&h, ep_host + hdr_off, sizeof h);
+    if (h.max_tokens < 1 || h.max_rows < h.max_tokens || h.n_tokens < 1 || h.n_tokens > h.max_tokens || h.n_rows < 1 ||
+        h.n_rows > h.max_rows || h.n_exp < 1 || h.n_exp > h.n_expert) { err = "ep worker prefill: bad header"; return false; }
+    const int64_t N = h.n_embd;
+    const core::EpPfLayout pl = core::ep_pf_layout(pf_base, h.max_tokens, h.max_rows, N, h.n_expert);
+    const core::Exl3ExpertDesc& dsc = strata::kernels::cpu::expert_layout().exl3_desc;
+    // Wide experts (>= STRATA_EP_TI_PF_GEMM_MIN rows, default 16): Strata's own CUDA prompt path for an EXL3 expert, reused
+    // as is (prefill.cpp's per-expert walk): exl3_reconstruct_expert_f16 -> Gemm::f16 gate/up -> swiglu -> Gemm::f16 down.
+    // Narrow ones: exl3_moe_grouped (the decode kernel, a GEMV per row).  Both write the unweighted f32 row of every entry.
+    static const int64_t gemm_min = [] { const char* v = std::getenv("STRATA_EP_TI_PF_GEMM_MIN"); return v != nullptr ? std::atoll(v) : 16; }();
+    const int64_t FF = (int64_t) dsc.gate.nj * 16;
+    struct Bufs { bool init = false; cudaStream_t s = nullptr; float* x32 = nullptr; float* y = nullptr; void* scratch = nullptr;
+                  unsigned long long* gp = nullptr; int32_t* gs = nullptr; int32_t* ng = nullptr; int32_t* dst = nullptr; int32_t* tok = nullptr;
+                  uint16_t* x16 = nullptr; uint16_t* xs = nullptr; float* gu = nullptr; uint16_t* hh = nullptr; uint16_t* wgu = nullptr;
+                  uint16_t* wd = nullptr; int32_t* rt = nullptr; Gemm gemm; uint64_t n_gemm = 0, n_gemv = 0; };
+    static Bufs b;
+    if (!b.init) {
+        b.init = true;
+        const bool ok = cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc((void**) &b.x32, (size_t) h.max_tokens * N * 4) == cudaSuccess &&
+            cudaMalloc((void**) &b.y, (size_t) h.max_rows * N * 4) == cudaSuccess &&
+            cudaMalloc(&b.scratch, (size_t) strata::kernels::exl3_moe_grouped_scratch_bytes(dsc, (int) h.max_rows)) == cudaSuccess &&
+            cudaMalloc((void**) &b.gp, (size_t) h.n_expert * 8) == cudaSuccess &&
+            cudaMalloc((void**) &b.gs, (size_t) (h.n_expert + 1) * 4) == cudaSuccess &&
+            cudaMalloc((void**) &b.ng, 64) == cudaSuccess &&
+            cudaMalloc((void**) &b.dst, (size_t) h.max_rows * 4) == cudaSuccess &&
+            cudaMalloc((void**) &b.tok, (size_t) h.max_rows * 4) == cudaSuccess &&
+            cudaMalloc((void**) &b.x16, (size_t) h.max_tokens * N * 2) == cudaSuccess &&
+            cudaMalloc((void**) &b.xs, (size_t) h.max_rows * N * 2) == cudaSuccess &&
+            cudaMalloc((void**) &b.gu, (size_t) h.max_rows * 2 * FF * 4) == cudaSuccess &&
+            cudaMalloc((void**) &b.hh, (size_t) h.max_rows * FF * 2) == cudaSuccess &&
+            cudaMalloc((void**) &b.wgu, (size_t) 2 * FF * N * 2) == cudaSuccess &&
+            cudaMalloc((void**) &b.wd, (size_t) N * FF * 2) == cudaSuccess &&
+            cudaMalloc((void**) &b.rt, (size_t) h.max_rows * 4) == cudaSuccess;
+        std::string ge;
+        if (ok && !b.gemm.init(b.s, (int64_t) 1 << 16, ge)) { err = "ep worker prefill: gemm: " + ge; b.init = false; return false; }
+        if (!ok) { (void) cudaGetLastError(); b.init = false; err = "ep worker prefill: device buffers"; return false; }
+        std::fprintf(stderr, "strata ep peer worker: prompt share up to %lld tokens / %lld rows a command; experts of >= %lld rows by "
+                             "Strata's prompt GEMMs (rebuilt fp16 W), narrower by the grouped decode kernel\n", (long long) h.max_tokens,
+                     (long long) h.max_rows, (long long) gemm_min);
+    }
+    const int32_t* ex = (const int32_t*) (ep_host + pl.exps);
+    const int32_t* of = (const int32_t*) (ep_host + pl.offs);
+    const int32_t* cn = (const int32_t*) (ep_host + pl.cnts);
+    const int32_t* rt = (const int32_t*) (ep_host + pl.rt);
+    for (int64_t r = 0; r < h.n_rows; ++r)
+        if (rt[r] < 0 || rt[r] >= h.n_tokens) { err = "ep worker prefill: a row's token is out of range"; return false; }
+    std::vector<unsigned long long> gp;
+    std::vector<int32_t> gs, dst, tok;
+    std::vector<std::pair<int64_t, const uint8_t*>> wide;   // (expert index, its blob)
+    for (int64_t i = 0; i < h.n_exp; ++i) {
+        const int32_t sl = cache.slot_of(h.layer, ex[i]);
+        if (sl < 0) { err = "ep worker prefill: layer " + std::to_string(h.layer) + " expert " + std::to_string(ex[i]) + " is not this worker's"; return false; }
+        if ((i == 0 && of[0] != 0) || (i > 0 && of[i] != of[i - 1] + cn[i - 1]) || cn[i] < 1 || of[i] < 0 || (int64_t) of[i] + cn[i] > h.n_rows) { err = "ep worker prefill: the expert rows are not contiguous"; return false; }
+        if (cn[i] >= gemm_min) { wide.push_back({i, cache.device_slot(sl)}); continue; }
+        gp.push_back((unsigned long long) (uintptr_t) cache.device_slot(sl));
+        gs.push_back((int32_t) dst.size());
+        for (int32_t q = 0; q < cn[i]; ++q) { dst.push_back(of[i] + q); tok.push_back(rt[of[i] + q]); }
+    }
+    if (of[h.n_exp - 1] + cn[h.n_exp - 1] != h.n_rows) { err = "ep worker prefill: the row count does not match"; return false; }
+    bool ok = cudaMemcpyAsync(b.x16, ep_dev + pl.x, (size_t) h.n_tokens * N * 2, cudaMemcpyDeviceToDevice, b.s) == cudaSuccess;   // (the mapping, once)
+    if (ok && !gp.empty()) {   // the narrow experts: one grouped launch over their entries
+        gs.push_back((int32_t) dst.size());
+        const int32_t ngv = (int32_t) gp.size();
+        ok = cudaMemcpyAsync(b.gp, gp.data(), gp.size() * 8, cudaMemcpyHostToDevice, b.s) == cudaSuccess &&
+             cudaMemcpyAsync(b.gs, gs.data(), gs.size() * 4, cudaMemcpyHostToDevice, b.s) == cudaSuccess &&
+             cudaMemcpyAsync(b.ng, &ngv, 4, cudaMemcpyHostToDevice, b.s) == cudaSuccess &&
+             cudaMemcpyAsync(b.dst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice, b.s) == cudaSuccess &&
+             cudaMemcpyAsync(b.tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice, b.s) == cudaSuccess;
+        if (ok) f16_to_f32_wide(b.x32, b.x16, h.n_tokens * N, b.s);
+        ok = ok && strata::kernels::exl3_moe_grouped(b.gp, b.gs, b.ng, b.dst, b.tok, (int) dst.size(), dsc, b.x32, N, b.y, N, b.scratch, b.s, 0);
+        b.n_gemv += gp.size();
+    }
+    if (ok && !wide.empty()) {   // the wide experts: Strata's prompt GEMMs (prefill.cpp's EXL3 per-expert walk)
+        ok = cudaMemcpyAsync(b.rt, rt, (size_t) h.n_rows * 4, cudaMemcpyHostToDevice, b.s) == cudaSuccess;
+        for (size_t w = 0; ok && w < wide.size(); ++w) {
+            const int64_t i = wide[w].first, o0 = of[i], ne = cn[i];
+            gather_rows_f16(b.xs + o0 * N, b.x16, b.rt + o0, ne, b.s);
+            ok = strata::kernels::exl3_reconstruct_expert_f16(wide[w].second, dsc, b.wgu, b.wd, b.s);
+            if (!ok) { err = "ep worker prefill: an EXL3 expert could not be rebuilt"; return false; }
+            b.gemm.f16(b.xs + o0 * N, b.wgu, b.gu + o0 * 2 * FF, ne, 2 * FF, N);
+            swiglu_split_f16(b.gu + o0 * 2 * FF, b.hh + o0 * FF, ne, (int) FF, true, b.s);
+            b.gemm.f16(b.hh + o0 * FF, b.wd, b.y + o0 * N, ne, N, FF);
+        }
+        b.n_gemm += wide.size();
+    }
+    ok = ok && cudaMemcpyAsync(ep_host + pl.y, b.y, (size_t) h.n_rows * N * 4, cudaMemcpyDeviceToHost, b.s) == cudaSuccess &&
+         cudaStreamSynchronize(b.s) == cudaSuccess;
+    if (!ok) { err = std::string("ep worker prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    static std::atomic<uint64_t> n_cmd{0}, n_rows_all{0};
+    ++n_cmd; n_rows_all += (uint64_t) h.n_rows;
+    return true;
+}
+
+bool set_ep_owner_prefill(int dev1, const int32_t* h_res1, const core::ExpertCache* cache1, int64_t n_layers, int64_t n_expert,
+                          int64_t n_embd, int64_t k, int64_t max_tokens, std::string& err) {
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.exl3 || !strata::kernels::exl3_prefill_fused_supported(lay.exl3_desc)) { err = "EP owner prefill: needs EXL3 K4 mul1 experts (the fused prompt kernels)"; return false; }
+    if (dev1 < 0 || h_res1 == nullptr || cache1 == nullptr || max_tokens < 1) { err = "EP owner prefill: no owner card"; return false; }
+    EpOwnerPf& o = g_epo;
+    o.dev = dev1; o.h_res1 = h_res1; o.cache1 = cache1;
+    o.L = n_layers; o.NE = n_expert; o.N = n_embd; o.K = k;
+    o.FF = (int64_t) lay.exl3_desc.gate.nj * 16;
+    o.max_tokens = max_tokens; o.max_rows = max_tokens * k;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    bool ok = true;
+    void* td = nullptr; void* xd = nullptr;
+    ok = cudaHostAlloc((void**) &o.xh, (size_t) o.max_tokens * o.N * 2, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc((void**) &o.tok_h, (size_t) o.max_tokens * 4, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc((void**) &o.yh, (size_t) o.max_rows * o.N * 4, cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc((void**) &o.rt_h, (size_t) o.max_rows * 4, cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostGetDevicePointer(&xd, o.xh, 0) == cudaSuccess && cudaHostGetDevicePointer(&td, o.tok_h, 0) == cudaSuccess &&
+         cudaEventCreateWithFlags(&o.ev, cudaEventDisableTiming) == cudaSuccess;
+    o.xd0 = (uint16_t*) xd; o.tok_d0 = (const int32_t*) td;
+    if (ok) {
+        cudaSetDevice(dev1);
+        ok = cudaStreamCreateWithFlags(&o.s1, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaMalloc((void**) &o.x1, (size_t) o.max_tokens * o.N * 2) == cudaSuccess &&
+             cudaMalloc((void**) &o.xr1, (size_t) o.max_rows * o.N * 2 * 2) == cudaSuccess &&
+             cudaMalloc((void**) &o.hr1, (size_t) o.max_rows * o.FF * 2) == cudaSuccess &&
+             cudaMalloc((void**) &o.y1, (size_t) o.max_rows * o.N * 4) == cudaSuccess &&
+             cudaMalloc((void**) &o.rt1, (size_t) o.max_rows * 4) == cudaSuccess;
+        cudaSetDevice(prev);
+    }
+    if (!ok) { (void) cudaGetLastError(); err = "EP owner prefill: buffers"; return false; }
+    o.on = true;
+    std::fprintf(stderr, "strata prefill: EP owner prefill: card %d computes its own experts for prompt chunks of up to %lld tokens "
+                         "(%.2f GiB on it, %.2f GiB pinned)\n", dev1, (long long) max_tokens,
+                 ((double) o.max_tokens * o.N * 2 + (double) o.max_rows * (o.N * 4 + o.FF * 2 + o.N * 4 + 4)) / 1073741824.0,
+                 ((double) o.max_tokens * (o.N * 2 + 4) + (double) o.max_rows * (o.N * 4 + 4)) / 1073741824.0);
+    return true;
+}
 }  // namespace strata::prefill

@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <thread>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -42,6 +43,8 @@
 #include <vector>
 
 namespace strata::core {
+
+class HeteroStage;   // hetero_stage.hpp: a layer stage in another native runtime (another process)
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -95,6 +98,20 @@ struct VerifyEp {
     const uint8_t* cache_base1 = nullptr;            ///< the peer's expert arena
     const unsigned long long* slot_off1 = nullptr;   ///< the peer's per-slot offsets, its memory (null: slot * blob1)
     int64_t blob1 = 0;
+    // C-EP-TRANSPORT: a third owner in another native runtime's process (the CUDA worker, ep_peer.hpp): its pairs are
+    // on neither card; res1_on0 / res0_on1 above then already count them as the OTHER card's (merged tables)
+    class HeteroStage* ti = nullptr;
+    const int32_t* h_res2 = nullptr;     ///< host [n_layers * n_expert]: >= 0 where the third owner holds the pair
+    const int32_t* notti_on0 = nullptr;  ///< this card's memory: -1 where the third owner holds the pair, 0 elsewhere
+    // C-EP-TRANSPORT, the EP-aware RAM complement: the coldest pairs, on no GPU, are the CPU's (the pool, per layer, as the
+    // doorbell graph serves misses); res1_on0 / res0_on1 then count them as the other card's as well (merged tables)
+    const int32_t* h_cpu = nullptr;      ///< host [n_layers * n_expert]: >= 0 where the CPU owns the pair
+    const int32_t* notcpu_on0 = nullptr; ///< this card's memory: -1 where the CPU owns the pair, 0 elsewhere
+    // STRATA_EP_COLD=stream: the cold (CPU-owned) pairs' original blobs in pinned mapped host memory, read in place by this
+    // card's grouped experts inside the EP graph (GPU streaming over PCIe: no host round trip, no CPU compute)
+    const int32_t* cold_slot_on0 = nullptr;      ///< this card's memory [n_layers * n_expert]: the pair's cold slot or -1
+    const uint8_t* cold_base = nullptr;          ///< the pinned blobs, this card's address of them
+    const unsigned long long* cold_off = nullptr;   ///< this card's memory: byte offset of every cold slot
 };
 
 struct VerifyHits {
@@ -114,7 +131,14 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     void set_ep(const VerifyEp& ep) { ep_cfg_ = ep; }                       // expert parallelism: before init
-    bool ep_on() const { return ep_cfg_.device >= 0; }
+    // Hybrid (STRATA_SPLIT_EP_TI): a layer-split stage whose only expert peer is the third owner (the CUDA worker) - EP
+    // without a second in-process card.  ep_on(): any peer; ep_amd(): the in-process peer card (its stream, graph, inbox)
+    // (cold only: a hybrid split's stage whose card holds all but a few of its pairs streams those from pinned blobs - the
+    //  all-resident zero-doorbell graph instead of the doorbell graph a single missing pair forces)
+    bool ep_on() const { return ep_cfg_.device >= 0 || ep_cfg_.ti != nullptr || ep_cfg_.cold_base != nullptr; }
+    bool ep_amd() const { return ep_cfg_.device >= 0; }
+    /// the EP-aware RAM complement is in this window: the all-resident EP graph plus the host's per-layer CPU service
+    bool ep_cpu_on() const { return ep_on() && ep_cfg_.notcpu_on0 != nullptr && ep_cfg_.cold_base == nullptr && ar_on(); }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -238,6 +262,10 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// P0 native heterogeneous: layers between this stage and `next` run in another native runtime's process (hetero_stage.hpp).
+    /// This stage's hand-off (set_stage's handoff_out + set_handoff_flags' out word) is that worker's input; before
+    /// `next` runs a window or commits, the same window / commit is posted to the worker (in order).  Set before `init`.
+    void set_hetero_next(HeteroStage* h) { hetero_ = h; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -646,6 +674,16 @@ private:
     VerifyEp ep_cfg_;
     cudaStream_t ep_q_ = nullptr;                  ///< the peer's stream
     uint32_t* ep_ctr0_ = nullptr;                  ///< this card's window epoch
+    uint8_t* ti_dev_ = nullptr; uint8_t* ti_host_ = nullptr;   ///< the third owner's EP region (mapping): this card's alias / host view
+    float* ti_rows_ = nullptr;                     ///< this card's memory: the third owner's rows, DMA'd from the mapping
+    uint64_t ti_inbox_ = 0, ti_inflag_ = 0, ti_rowsoff_ = 0, ti_ret_ = 0;   ///< EpRegion offsets
+    /// C-EP-TRANSPORT: the Windows HIP runtime batches submitted commands on the host; a card spinning for work still in the
+    /// other card's unflushed batch waits to its bound (xprobe_d2d: 48-layer ping-pong 2008 ms -> 4.7-14 ms with a querying
+    /// thread).  While an EP window is in flight this thread queries both streams every STRATA_EP_FLUSH_US (50) us.
+    std::thread ep_watch_th_;
+    std::atomic<bool> ep_watch_stop_{false};
+    std::thread ep_flush_th_;
+    std::atomic<bool> ep_flush_on_{false}, ep_flush_stop_{false};
     uint32_t* ep_ctr1_ = nullptr;                  ///< the peer's window epoch
     void* ep_inbox_ = nullptr;                     ///< host region: per group, ids then q8_1 rows
     void* ep_inbox_d0_ = nullptr;                  ///< ... this card's alias
@@ -666,7 +704,10 @@ private:
     uint32_t* h_ep_plan_err1_ = nullptr; uint32_t* ep_plan_err1_ = nullptr;   ///< the peer's plan error (on neither card)
     uint32_t ep_spin_ = 2000000u;                  ///< STRATA_EP_SPIN_MAX: reads before a wait gives up
     size_t ep_slot_bytes_ = 0, ep_xq_off_ = 0;     ///< inbox: bytes per group, offset of the q8_1 rows
-    cudaGraphExec_t ep_exec_[9] = {};              ///< the peer's graph per window size
+    cudaGraphExec_t ep_exec_[strata::kernels::kVerifyMaxT + 1] = {};   ///< the peer's graph per window size (up to the widest window)
+    std::map<std::vector<int>, cudaGraphExec_t> ep_exec_bm_;   ///< C6 EP: the peer's graph per batch window (G = 1)
+    bool ep_launch_peer(cudaGraphExec_t ex, int T, int G, std::string& err);   ///< Ti post + flusher + the peer's graph
+    bool ep_cpu_serve_all(PoolMultiFn pool, void* user, int T, int G, std::string& err);   ///< the CPU owner's layers, blocking
     bool ep_init(std::string& err);
     void ep_free();
     bool ep_check(std::string& err);               ///< after a window: the waits and the peer's plan did not fail
@@ -700,6 +741,7 @@ private:
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
+    HeteroStage* hetero_ = nullptr;   ///< set_hetero_next
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
@@ -798,6 +840,11 @@ private:
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
+    // EP-aware RAM complement: one doorbell slot per layer-step (2 * n_layers), so the GPU, which no longer waits for the
+    // host at a step without a CPU entry, never overwrites a step's ids/rows before the host has served it
+    float* h_epx_ = nullptr;     float* m_epx_ = nullptr;       // [2 * n_layers][T * n_embd]
+    int32_t* ep_cplan_ = nullptr;   ///< STRATA_EP_COLD=stream: the cold entries' plan per group (device arena)
+    int32_t* h_epids_ = nullptr; int32_t* m_epids_ = nullptr;   // [2 * n_layers][T * k]
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;

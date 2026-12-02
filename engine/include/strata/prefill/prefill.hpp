@@ -24,10 +24,24 @@
 #include <memory>
 #include <string>
 
-namespace strata::core { class PeerExperts; }
+namespace strata::core { class PeerExperts; class HeteroStage; }
 namespace strata::kernels::cpu { class ExpertPool; }
 
 namespace strata::prefill {
+/// C-EP-TRANSPORT / owner V6: resident-only EXL3 peer prefill.  With expert parallelism the experts card `dev1` holds
+/// (`h_res1`: [n_layers * n_expert] its slot or -1, kept alive by the caller) are computed THERE for every prompt chunk of
+/// up to `max_tokens` tokens: this GPU gathers the chunk's fp16 MoE input rows those experts read, card dev1 runs
+/// exl3_moe_prefill_group on its own cache and its unweighted rows come back into Dm's tail (the x3c block) - the
+/// routing, the weights and the combine stay this GPU's.  No expert weight crosses PCIe for them.
+bool set_ep_owner_prefill(int dev1, const int32_t* h_res1, const core::ExpertCache* cache1, int64_t n_layers,
+                          int64_t n_expert, int64_t n_embd, int64_t k, int64_t max_tokens, std::string& err);
+/// Hybrid split EP (STRATA_SPLIT_EP_TI_PF): the same owner prefill with the CUDA worker (another process, `ti`) as the owner
+/// of the pairs h_res2 marks (>= 0): the stage card `stage_dev` gathers their rows into the mapping's prompt area (at
+/// `pf_base` past the EP region's start) and the worker computes them (ep_ti_prefill_serve); its rows come back the same way.
+bool set_ep_ti_prefill(core::HeteroStage* ti, int stage_dev, const int32_t* h_res2, int64_t n_layers, int64_t n_expert,
+                       int64_t n_embd, int64_t k, int64_t max_tokens, int64_t max_rows, uint64_t pf_base, std::string& err);
+/// The worker's side: one EpPrefill command over its own cache (the EP region's host view / this card's alias).
+bool ep_ti_prefill_serve(uint8_t* ep_host, uint8_t* ep_dev, uint64_t pf_base, const core::ExpertCache& cache, std::string& err);
 
 struct PrefillStats {
     int64_t tokens = 0;
@@ -289,6 +303,13 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
+    /// P0 native heterogeneous (hetero_stage.hpp).  On the stage BEFORE the worker's layers (next != null): its two
+    /// hand-off buffers are the shared mapping's prompt inputs, every chunk is posted to the worker and waited for,
+    /// and `next` reads the worker's output rows.  On the WORKER (next == null, layer_end before the last layer): the
+    /// chunk's residual goes to the mapping's output buffer (run_hetero_chunk).  Set before `init`.
+    void set_hetero(core::HeteroStage* h) { hetero_ = h; }
+    /// The worker: one prompt chunk of T tokens at pos0, its input rows in the mapping's buffer `buf`.
+    bool run_hetero_chunk(int64_t T, int64_t pos0, int buf, std::string& err);
 
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
@@ -421,6 +442,8 @@ private:
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    core::HeteroStage* hetero_ = nullptr;   ///< set_hetero
+    int hetero_buf_ = 0;                    ///< the worker: the output buffer of the chunk being read
     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
     const void* hand_ev_ = nullptr;
