@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.2 - 2026-12-03 - scoped inference improvements (source only)
+
+### Fixes
+- No standalone defect fix in this delta; existing v0.2.1 guards are retained.
+
+### Features
+- Opt-in marginal proposal admission for pipelined MTP (STRATA_PIPED_MTP_MARGINAL=1). Restrict enablement to the tested C6 geometry; default remains off.
+- Model-free PLE parity and marginal admission regression tests.
+
+### Improvements
+- Host NG6/PLE decode removes redundant integer modulo operations on the verified domain, with scalar oracle fallback and STRATA_PLE_DECODE_HOIST=0 override. Lab host component: 21.30 to 12.07 us per 16-row-token (-43.3%); no measured end-to-end speedup. Local release-worktree MSVC parity: 107,776 cases, zero mismatches.
+- RDNA4 WMMA prefill skips fully unused 16-row LDS fragments while preserving partially-live zero-fill. Lab: 104/104 token streams and 13/13 state hashes identical; end-to-end performance within noise.
+- MTP admission lab C6 matched pairs: +4.8% / +8.6% simulated-request decode throughput. Teacher-forced KL mean 0.0007 nats, max 0.030; one schedule-sensitive near-tie greedy token flip, not bit-exact. No universal decode speed or quality claim.
+
+### Limitations
+- Measurements belong to separate accepted lab snapshots; exact combined release native runtime is not certified. Solo pipelined GDN restore and partial NVMe restore remain outside this delta. No binary or model weights.
+
 ## v0.2.1 - 2026-12-02 - heterogeneous source release
 
 ### Fixes

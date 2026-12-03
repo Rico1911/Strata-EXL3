@@ -158,6 +158,7 @@
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/marginal_gate.hpp"
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
@@ -18289,6 +18290,14 @@ int main(int argc, char** argv) {
             float ad_ema = 1.0f;   // STRATA_PIPED_MTP_ADAPT: the share of its first proposals kept (recent windows weigh most)
             int tf_req = -1;       // STRATA_TF_FILE: the teacher-forced continuation this request emits (-1: none)
             int ad_skip = 0;       // ... and the windows it sent without proposals since its last probe
+            // STRATA_PIPED_MTP_MARGINAL (marginal_gate.hpp): the share of its proposals kept (recent windows
+            // weigh most, seeded whole), the accepted tokens its windows made per ms (0: unmeasured yet), the
+            // windows it sent without proposals since its last probe, and its last verdict's clock and
+            // capture count (the round-time guards plk's sample uses)
+            float mg_q = 1.0f, mg_rt = 0.0f;
+            int mg_skip = 0;
+            Clock::time_point mg_t;
+            uint64_t mg_caps = 0;
             int chain_n = 1 << 20; // the outputs its last drafter chain was launched for, where set (STRATA_PIPED_MTP_BUDGET_MAXACT)
             // STRATA_PIPED_MTP_RING: while pm_off, the kept rows' positions [pm_rp0, pm_rp0 + pm_rn) in the slot's host
             // ring with the token after each (pm_rtok); pm_rdone of them caught up already; pm_rbad: a gap or overflow
@@ -19503,13 +19512,28 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: a slot whose next proposals are drafting (its chain in flight on the drafter's stream), and
         // per slot the event after the copy of its rows on the last stage's stream, which the chain waits for
         std::vector<char> pm_drafting(bs.size(), 0);
+        // STRATA_PIPED_MTP_MARGINAL=1 (opt-in; unset/0: off, as before): proposals are gated by the price of the
+        // row they add, not by a slot count - E06's marginal rule, audited offline on 75,401 recorded windows
+        // (it would draft 27,986 of the 31,203 the ADMIT gate held off and stop only 25 of its 44,198 drafted
+        // ones, predicting +10.466% against the measured no-latch ceiling) and priced online here
+        // (marginal_gate.hpp): a slot's proposals ride its window while the accepted tokens per ms its extra
+        // row is expected to make beat those of the windows at this occupancy; while either side is unmeasured
+        // nothing is gated, and a priced-out slot keeps its drafter chain running (its K/V stays whole, as with
+        // ADAPT), riding again on one probe window every STRATA_PIPED_MTP_MARGINAL_PROBE (default 8) - the
+        // price is re-tested, never latched. With the rule on, STRATA_PIPED_MTP_ADMIT never latches (the rule
+        // owns the decision its audit re-decided); MAX_ACTIVE, BUDGET and ADAPT keep their own opt-in effects.
+        // The verifier remains authoritative; floating-point schedule changes can flip near-tie picks.
+        static const bool pm_marginal = [] { const char* v = std::getenv("STRATA_PIPED_MTP_MARGINAL"); return v != nullptr && v[0] == '1'; }();
+        static const int pm_marg_probe = [] { const char* v = std::getenv("STRATA_PIPED_MTP_MARGINAL_PROBE"); return v ? std::max(1, std::atoi(v)) : 8; }();
+        int64_t pm_marg_cut = 0, pm_marg_probed = 0;
+        std::vector<strata::program::marginal_gate::Bucket> pm_row(bs.size() + 1);   // one learner a number of active slots
         // STRATA_PIPED_MTP_ADMIT=N (opt-in): a request admitted while more than N slots are active (itself included) runs
         // without drafts for its whole life: no chain is launched for it, so its drafter needs no catch-up and nothing
         // is suspended mid-request (P7: one draft per slot +29% at C2, +9-19% at C4, -4% at C8 - verify rows touch more
         // experts once every slot fills the window).  Requests admitted under light load keep drafting.
         static const int pm_admit_n = [] { const char* v = std::getenv("STRATA_PIPED_MTP_ADMIT"); return v ? std::atoi(v) : 0; }();
         auto pm_admit_off = [&]() -> bool {
-            if (pm_admit_n <= 0) return false;
+            if (pm_admit_n <= 0 || pm_marginal) return false;   // (MARGINAL: the per-window price owns the decision)
             return (int) std::count_if(bs.begin(), bs.end(), [](const BSlot& x) { return x.active; }) > pm_admit_n;
         };
         std::vector<int> pm_all_kept(bs.size(), 0);   // (STRATA_SLOT_READ_AHEAD: a forced window's rows per slot, for its commits)
@@ -19858,6 +19882,28 @@ int main(int argc, char** argv) {
                     // STRATA_PIPED_MTP_ADAPT: how often its first proposal was kept, over its windows that had one
                     if (pm_adapt_q > 0 && blk.n > 1 && !sl.w_lk)
                         sl.ad_ema += 0.25f * ((blk.keep > 1 ? 1.0f : 0.0f) - sl.ad_ema);
+                    // STRATA_PIPED_MTP_MARGINAL: the rule's two sides, learned on the verdicts - the bucket's
+                    // window-time pair (this slot's rows at 1 / at 2 and more) and its rate, and the slot's own
+                    // proposal share and tokens per ms. A round across a graph capture, or one where the
+                    // pipeline stood still (over 150 ms between verdicts), prices nothing: plk's own guards.
+                    if (pm_marginal) {
+                        const Clock::time_point mnow = Clock::now();
+                        const uint64_t mcaps = strata::core::Verifier::graphs_made();
+                        if (sl.mg_t != Clock::time_point{}) {
+                            const double dt = std::chrono::duration<double, std::milli>(mnow - sl.mg_t).count();
+                            if (dt > 0.0 && dt < 150.0 && mcaps == sl.mg_caps) {
+                                const int occ = (int) std::count_if(bs.begin(), bs.end(),
+                                                                    [](const BSlot& x) { return x.active; });
+                                pm_row[(size_t) occ].window(dt, blk.n, blk.keep);
+                                const double r = (double) blk.keep / dt;
+                                sl.mg_rt = sl.mg_rt > 0.0f ? 0.75f * sl.mg_rt + 0.25f * (float) r : (float) r;
+                            }
+                        }
+                        if (blk.n > 1 && !sl.w_lk)   // (the share of its proposals this window kept, seeded whole)
+                            sl.mg_q += 0.25f * ((float) (blk.keep - 1) / (float) (blk.n - 1) - sl.mg_q);
+                        sl.mg_t = mnow;
+                        sl.mg_caps = mcaps;
+                    }
                 }
                 if (plk && !blk.rd) {
                     // The policy's sample: the window's size and what it kept, in the slot's time since its last verdict
@@ -20363,6 +20409,21 @@ int main(int argc, char** argv) {
                                     if (++sl.ad_skip < pm_adapt_probe) { nd = 0; ++pm_adapt_skipped; }
                                     else sl.ad_skip = 0;
                                 }
+                                // STRATA_PIPED_MTP_MARGINAL: the row pays for itself or it stays out
+                                // (marginal_gate.hpp): the accepted tokens per ms the slot's proposals are
+                                // expected to make (its realized share over the measured ms of the row) against
+                                // those of this occupancy's windows without proposals (the slot's own rate once
+                                // it has one). Unmeasured either side: the proposals ride.
+                                if (pm_marginal && nd > 0 && !sl.w_lk) {
+                                    const int occ = (int) std::count_if(bs.begin(), bs.end(),
+                                                                        [](const BSlot& x) { return x.active; });
+                                    const double tpm = sl.mg_rt > 0.0f ? (double) sl.mg_rt
+                                                                       : pm_row[(size_t) occ].tokens_per_ms();
+                                    if (!strata::program::marginal_gate::drafts(sl.mg_q, pm_row[(size_t) occ].row_ms(), tpm)) {
+                                        if (strata::program::marginal_gate::probe_due(sl.mg_skip, pm_marg_probe)) ++pm_marg_probed;
+                                        else { nd = 0; ++pm_marg_cut; }
+                                    }
+                                }
                                 nds[t] = nd;
                                 used += 1 + (pmtp_budget ? std::min(nd, 1) : nd);
                             }
@@ -20535,6 +20596,9 @@ int main(int argc, char** argv) {
                                  (long long) pm_ring_lost);
                 if (pm_adapt_q > 0)
                     std::fprintf(stderr, " (adapt: %lld windows without proposals)", (long long) pm_adapt_skipped);
+                if (pm_marginal)
+                    std::fprintf(stderr, " (marginal: %lld windows without proposals, %lld probes)",
+                                 (long long) pm_marg_cut, (long long) pm_marg_probed);
                 if (!tf_lines.empty()) {
                     std::fprintf(stderr, " (teacher forcing: %lld rows logged, %lld whose copied logits' argmax was not the "
                                          "window's pick)", (long long) tf_rows, (long long) tf_pick_mismatch);
@@ -20562,6 +20626,7 @@ int main(int argc, char** argv) {
                 }
                 bt_windows = bt_rows = bt_tokens = bt_accepted = 0;
                 pm_adapt_skipped = pm_budget_extra = pm_budget_cut = 0;
+                pm_marg_cut = pm_marg_probed = 0;
                 bt_lk_windows = bt_lk_drafts = bt_lk_ok = 0;
                 bt_rd_rows = bt_rd_turns = bt_rd_ahead = 0;
                 // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for

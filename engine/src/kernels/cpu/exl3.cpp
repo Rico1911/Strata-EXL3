@@ -322,4 +322,34 @@ void exl3_ngram_decode_row(const uint16_t* ring, int K, const uint16_t* lut, int
     }
 }
 
+void exl3_ngram_decode_row_hoist(const uint16_t* ring, int K, const uint16_t* lut, int dim,
+                                 const float* bias, float* out) {
+    // Delegation guard: outside the header's proof domain the oracle's own path runs, so the hoist
+    // cannot change a value for any input.
+    if (K < 1 || K > 8 || (15 + K) / K > dim) {
+        exl3_ngram_decode_row(ring, K, lut, dim, bias, out);
+        return;
+    }
+    const uint16_t* stream = ring + 1;
+    const float scale = h2f(ring[0]);
+    const int nsym = (15 + K) / K;
+    for (int i = 0; i < dim; ++i) {
+        uint32_t state = 0;
+        for (int j = 0; j < nsym; ++j) {
+            int p = i - j;
+            if (p < 0) p += dim;   // == ((i - j) % dim + dim) % dim for j < nsym <= dim
+            const int b0 = p * K;
+            uint32_t sym = 0;
+            for (int q = 0; q < K; ++q) {
+                const int b = b0 + q;   // == (b0 + q) % total_bits: b <= dim*K-1, never wraps
+                sym |= (uint32_t)((stream[b >> 4] >> (b & 15)) & 1) << q;
+            }
+            state |= sym << (j * K);
+        }
+        state &= 0xFFFF;
+        const float v = h2f(lut[state]) * scale;
+        out[i] = bias ? v + bias[i] : v;
+    }
+}
+
 }  // namespace strata::kernels::cpu

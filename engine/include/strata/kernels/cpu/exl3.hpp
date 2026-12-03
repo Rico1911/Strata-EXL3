@@ -54,4 +54,16 @@ void exl3_folded_gemv(const uint16_t* trellis, int ki, int nj, int bits, Exl3Cod
 void exl3_ngram_decode_row(const uint16_t* ring, int K, const uint16_t* lut, int dim,
                            const float* bias, float* out);
 
+// Bit-identical hoist of the row decoder above (D-CPU-02/03 handoff, I-CPU-PLE measured candidate,
+// integrated by I-RECOVER-PLE): PleTable::Impl::decode runs it by default on the supported domain and
+// STRATA_PLE_DECODE_HOIST=0 is the explicit debug override back to the oracle.  The oracle's two index
+// modulos are arithmetically redundant in the proof domain: for p in [0,dim), b0+q <= (dim-1)*K+(K-1)
+// = dim*K-1 = total_bits-1, so `(b0+q) % total_bits == b0+q`; and for j < nsym <= (15+K)/K <= dim,
+// `((i-j)%dim+dim)%dim` equals `i-j + (i<j ? dim : 0)`.  Every fp16/LUT/scale/bias operation is
+// preserved, so the outputs are bit-identical; the oracle stays untouched as the parity reference and
+// the fallback.  Outside the proof domain (K<1, K>8 - the verified K=1..8 range - or nsym>dim) this
+// delegates to the oracle.
+void exl3_ngram_decode_row_hoist(const uint16_t* ring, int K, const uint16_t* lut, int dim,
+                                 const float* bias, float* out);
+
 }  // namespace strata::kernels::cpu

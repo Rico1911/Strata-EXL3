@@ -1546,6 +1546,7 @@ __device__ __forceinline__ void pf_kloop_lds(const uint32_t* tr, int ki, int nj,
 #pragma unroll
         for (int rp = 0; rp < RP; ++rp) {
             const int rr = lrow + 64 * rp;
+            if (rr >= (nmb << 4)) continue;   // #627 live-row bound, fully-dead fragments only: rows >= nmb*16 (fragment rr>>4 >= nmb) reach no MMA (the K loop breaks at mb >= nmb) and no epilogue
             const bool live = rr < nrow;
             const uint16_t* g = arow_base + (size_t) (r0 + (live ? rr : 0)) * arow_stride + seg * 32 + c * 128;
 #pragma unroll
@@ -1555,6 +1556,7 @@ __device__ __forceinline__ void pf_kloop_lds(const uint32_t* tr, int ki, int nj,
     auto sstore = [&](int buf) {
 #pragma unroll
         for (int rp = 0; rp < RP; ++rp) {
+            if (lrow + 64 * rp >= (nmb << 4)) continue;   // same bound as gload: no MMA fragment reads LDS rows >= nmb*16; every read row is written every chunk
             uint16_t* d = lds + (size_t) buf * MT * kPfApitch + (lrow + 64 * rp) * kPfApitch + seg * 32;
 #pragma unroll
             for (int i = 0; i < 4; ++i) *(uint4*) (d + i * 8) = pre[rp][i];
@@ -1596,11 +1598,11 @@ __device__ __forceinline__ void pf_kloop_lds(const uint32_t* tr, int ki, int nj,
 
 // rows [p*64, p*64 + 64) of the accumulators into zs (caller syncs around it)
 template <int MT>
-__device__ __forceinline__ void pf_stage(float (*zs)[128], const pf_f8 (&acc)[MT / 16], int p, int wave, int lane) {
+__device__ __forceinline__ void pf_stage(float (*zs)[128], const pf_f8 (&acc)[MT / 16], int p, int nmb, int wave, int lane) {
     const int n = lane & 15, h = lane >> 4;
 #pragma unroll
     for (int mb = 0; mb < MT / 16; ++mb) {
-        if (mb / 4 != p) continue;
+        if (mb / 4 != p || mb >= nmb) continue;   // row blocks >= nmb hold no live row: their zs rows are read by no epilogue
 #pragma unroll
         for (int i = 0; i < 8; ++i) zs[(mb % 4) * 16 + 8 * h + i][wave * 16 + n] = acc[mb][i];
     }
@@ -1619,6 +1621,7 @@ __global__ void __launch_bounds__(256) pf_gu_kernel(PfGroupArgs a, const uint16_
     constexpr int NP = (MT + kPfHalf - 1) / kPfHalf, RW = (MT < kPfHalf ? MT : kPfHalf) / 8;   // passes; rows a wave a pass
     pf_f8 acc[MT / 16];
     float sgr[NP][RW][4];
+    const int nmb = (nrow + 15) >> 4;   // live row blocks: bound the zs stage below
     // gate
     if constexpr (MT == 64 || MT == 128) pf_kloop_lds<4, MT>((const uint32_t*) (blob + a.g_tr), ki, nj, tn, xr, (size_t) 2 * H, r0, nrow, lane, acc, (uint16_t*) smem);
     else pf_kloop<MT, 4>((const uint32_t*) (blob + a.g_tr), ki, nj, tn, xr, (size_t) 2 * H, r0, nrow, lane, acc);
@@ -1630,7 +1633,7 @@ __global__ void __launch_bounds__(256) pf_gu_kernel(PfGroupArgs a, const uint16_
     for (int p = 0; p < NP; ++p) {
         if (p * kPfHalf >= nrow) break;
         if (p > 0) __syncthreads();
-        pf_stage<MT>(zs, acc, p, wave, lane);
+        pf_stage<MT>(zs, acc, p, nmb, wave, lane);
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < RW; ++k) {
@@ -1661,7 +1664,7 @@ __global__ void __launch_bounds__(256) pf_gu_kernel(PfGroupArgs a, const uint16_
     for (int p = 0; p < NP; ++p) {
         if (p * kPfHalf >= nrow) break;
         __syncthreads();   // zs free
-        pf_stage<MT>(zs, acc, p, wave, lane);
+        pf_stage<MT>(zs, acc, p, nmb, wave, lane);
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < RW; ++k) {
@@ -1698,6 +1701,7 @@ __global__ void __launch_bounds__(256) pf_down_kernel(PfGroupArgs a, const uint1
     pf_f8 acc[MT / 16];
     if constexpr (MT == 64 || MT == 128) pf_kloop_lds<4, MT>((const uint32_t*) (blob + a.d_tr), ki, nj, tn, hr, (size_t) FF, r0, nrow, lane, acc, (uint16_t*) smem);
     else pf_kloop<MT, 4>((const uint32_t*) (blob + a.d_tr), ki, nj, tn, hr, (size_t) FF, r0, nrow, lane, acc);
+    const int nmb = (nrow + 15) >> 4;   // live row blocks (pf_stage writes no zs rows past them)
     const uint16_t* svd = (const uint16_t*) (blob + a.d_sv) + cb * 128;
     float sdv[4];
 #pragma unroll
@@ -1705,7 +1709,7 @@ __global__ void __launch_bounds__(256) pf_down_kernel(PfGroupArgs a, const uint1
     const int npass = (nrow + kPfHalf - 1) / kPfHalf;
     for (int p = 0; p < npass; ++p) {
         if (p > 0) __syncthreads();
-        pf_stage<MT>(zs, acc, p, wave, lane);
+        pf_stage<MT>(zs, acc, p, nmb, wave, lane);
         __syncthreads();
         const int pr = min(kPfHalf, nrow - p * kPfHalf);
         for (int row = wave; row < pr; row += 8) {
@@ -1827,6 +1831,7 @@ __global__ void __launch_bounds__(256) pf_dense_gemm_kernel(const uint16_t* xr, 
     float (*zs)[128] = reinterpret_cast<float (*)[128]>(smem);
     const int cb = blockIdx.x, r0 = blockIdx.y * MT, nrow = min(MT, rows - r0);
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, tn = cb * 8 + wave;
+    const int nmb = (nrow + 15) >> 4;   // live row blocks (the zs stage reads no rows past nrow)
     pf_f8 acc[MT / 16];
     if constexpr (MT == 64) pf_kloop_lds<K>(tr, ki, nj, tn, xr, (size_t) ki * 16, r0, nrow, lane, acc, (uint16_t*) smem);
     else pf_kloop<MT, K>(tr, ki, nj, tn, xr, (size_t) ki * 16, r0, nrow, lane, acc);
@@ -1836,7 +1841,7 @@ __global__ void __launch_bounds__(256) pf_dense_gemm_kernel(const uint16_t* xr, 
     const int npass = (nrow + kPfHalf - 1) / kPfHalf;
     for (int p = 0; p < npass; ++p) {
         if (p > 0) __syncthreads();
-        pf_stage<MT>(zs, acc, p, wave, lane);
+        pf_stage<MT>(zs, acc, p, nmb, wave, lane);
         __syncthreads();
         const int pr = min(kPfHalf, nrow - p * kPfHalf);
         for (int row = wave; row < pr; row += 8) {
