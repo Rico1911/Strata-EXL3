@@ -29,6 +29,18 @@ The reference list describes research and provenance, not a claim that every opt
 
 The host PLE decoder hoist is an original arithmetic refactor of this engine's MIT scalar decoder. The RDNA4 fragment guard is an original local adaptation of the live-row mechanism in [ExLlamaV3 #627](https://github.com/turboderp-org/exllamav3/pull/627) (MIT, reviewed revision c941019f). Marginal MTP admission is original local C++ informed by per-slot attribution in llama.cpp (MIT, b37e07286976fc9e6569), cost pricing in vLLM (Apache-2.0, 28d3d4923bd9dbd579dd), and adaptive probe/EMA ideas in SGLang (Apache-2.0, 3001be726d8090a4d499). No third-party code text was copied for these three changes; existing notices are retained.
 
+## v0.2.3 mechanism provenance
+
+MIT Strata adaptations, reviewed against pinned upstream PR heads and the existing MIT license:
+- [#7652](https://github.com/Niko1221/Strata/pull/7652) c1a05f7eb159b72ee96bda02605ec6d75bda2a98: spaced checkpoints; local exact RAM accounting and allocation-free selection/reclaim.
+- [#7656](https://github.com/Niko1221/Strata/pull/7656) b1ce2a4c8bb2f28b24c9c206f57948e046f9e0a4: partial session-file read.
+- [#7657](https://github.com/Niko1221/Strata/pull/7657) d3ea6c577c7668d12b92d3ba10270342900030af: fork matching, locally opt-in and constrained to mountable checkpoint depth.
+- [#7699](https://github.com/Niko1221/Strata/pull/7699) 93e43e2534c01312f5ebc0b8d9b307f69fbc4927: missing donor fallback.
+- [#7710](https://github.com/Niko1221/Strata/pull/7710) bdb2e5432f05c3b14d8d2fd4eb694b656805d0de: terminal MTP cell maintenance.
+- [#7724](https://github.com/Niko1221/Strata/pull/7724) 6a2465b4bcf97f4e1dffd543015f948341875868: pin alias skip, retaining local Linux HIP handling.
+
+Snapshot ordering and solo pipeline default gating are local changes. Existing Strata MIT copyright and test provenance comments are retained. No private Git history is distributed.
+
 ## Explicit Apache-2.0 attribution
 
 The independent oracle in `engine/tests/exl3_ref/` is vendored from Radiance (Apache-2.0) and adapted for the local parity tests. Its code remains Apache-2.0; the license and NOTICE are under `licenses/Radiance/`. The original ExLlamaV3 MIT notice is also retained. Crucible reference notices are retained in `licenses/Crucible/` for relevant derived portions. Do not redistribute models under the repository's software license.
