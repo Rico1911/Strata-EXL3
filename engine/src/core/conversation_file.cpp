@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_partial.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -173,11 +174,11 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool random_access = false) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                         FILE_FLAG_OPEN_REPARSE_POINT | (random_access ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN), nullptr);
         if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(h_, &info)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
@@ -355,7 +356,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool random_access = false) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -370,7 +371,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
-        try_direct();
+        if (!random_access) try_direct();
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -1174,10 +1175,72 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
 }
 } // namespace
 
+// The partial read's module (#7648, #7656 port): v1 only, read-only, STRATA_SESSION_PARTIAL gated.
+#include "conversation_partial.inc"
+
+// The public entry: part of a session file, up to the checkpoint chosen for this prompt.
+bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, const std::vector<int32_t>& prompt,
+                              SavedConversation& out, size_t& bytes, std::string& error,
+                              const SessionReadLimits& limits) {
+    const auto fits = [&limits](uint64_t need, std::string& why) {
+        return !limits.admit || limits.admit(need, why);
+    };
+    return session_partial_read_prefix_v1(path, id, prompt, out, bytes, error, limits, fits, nullptr, nullptr, nullptr);
+}
+
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
+    const ConversationCheckpoint* keep[kSessionCheckpointsMax];
+    const size_t n = session_checkpoints_select(chain, keep);
+    std::vector<ConversationCheckpoint> out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) out.push_back(*keep[i]);
+    return out;
+}
+
+std::vector<const ConversationCheckpoint*> session_checkpoints_spaced(const std::vector<ConversationCheckpoint>& chain) {
+    const ConversationCheckpoint* keep[kSessionCheckpointsMax];
+    const size_t n = session_checkpoints_select(chain, keep);
+    return std::vector<const ConversationCheckpoint*>(keep, keep + n);
+}
+
+size_t session_checkpoints_select(const std::vector<ConversationCheckpoint>& chain, const ConversationCheckpoint** out) {
+    // STRATA_SESSION_CKPT_EVERY=N: keep a checkpoint at least every N tokens as well as the deepest one, so a later
+    // restore can resume closer to its common prefix instead of only at the deepest point (the tail a request has to
+    // read again shrinks towards N instead of the whole suffix).  0 or unset keeps the deepest alone - the behaviour
+    // before the knob, byte for byte.  The list stays small (kSessionCheckpointsMax): each checkpoint carries the
+    // whole running state (~118 MB at this geometry), and the save's RAM admission below counts every copy it keeps.
+    // (Upstream Strata #7652 c1a05f7e, MIT; selection core here takes a caller's array instead of allocating, so the
+    // reclamation pass can call it under its no-allocation contract.)
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (!deepest) return {};
-    return {*deepest};
+    if (deepest == nullptr) return 0;
+    const char* ev = std::getenv("STRATA_SESSION_CKPT_EVERY");
+    const int64_t every = ev != nullptr && *ev != '\0' ? std::strtol(ev, nullptr, 10) : 0;
+    if (every <= 0) { out[0] = deepest; return 1; }
+    // A pinned chain keeps only pinned checkpoints, exactly as session_deepest_checkpoint chose its deepest pinned one.
+    bool any_pinned = false;
+    for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
+    size_t n = 0;
+    out[n++] = deepest;
+    for (const auto& c : chain) {
+        if ((any_pinned && !c.pinned) || &c == deepest) continue;
+        bool distant = true;   // not 'far': windows.h defines the old-model macro 'far' to nothing
+        for (size_t i = 0; i < n; ++i)
+            if (std::llabs((int64_t) out[i]->ids.size() - (int64_t) c.ids.size()) < every) { distant = false; break; }
+        if (!distant) continue;
+        out[n++] = &c;
+        if (n == kSessionCheckpointsMax) break;
+    }
+    // stable, and nonallocating: equal depths keep the chain's order, so the file's checkpoint list is deterministic.
+    // A bounded insertion sort (n <= kSessionCheckpointsMax), not std::stable_sort: stable_sort may allocate a fallback
+    // buffer, and the selection core runs under the reclaim's no-allocation contract (session_save_reclaim.hpp, proven
+    // by the deny_alloc window in session_save_reclaim_test).  It shifts only on a strict '<', so it is stable.
+    for (size_t i = 1; i < n; ++i) {
+        const ConversationCheckpoint* key = out[i];
+        size_t j = i;
+        while (j > 0 && key->ids.size() < out[j - 1]->ids.size()) { out[j] = out[j - 1]; --j; }
+        out[j] = key;
+    }
+    return n;
 }
 
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
@@ -1192,23 +1255,31 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
     return deepest;
 }
 
+uint64_t session_save_peak_bytes(const ConversationCheckpoint* const* keep, size_t n, const SessionSaveLive& live) {
+    uint64_t m = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
+    for (size_t i = 0; i < n; ++i) m = sat_add(m, sat_mul(2, keep[i]->bytes()));   // every kept copy, exactly once
+    m = sat_add(m, live.state_bytes);                                         // the live running state
+    m = sat_add(m, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
+    m = sat_add(m, sat_mul(live.images, sizeof(ConversationImageKey)));       // its images
+    m = sat_add(m, sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256));   // the K/V source directory
+    return m;
+}
+
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
-    uint64_t n = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
-    if (deepest) n = sat_add(n, sat_mul(2, deepest->bytes()));                // the list and the image's copy
-    n = sat_add(n, live.state_bytes);                                         // the live running state
-    n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
-    n = sat_add(n, sat_mul(live.images, sizeof(ConversationImageKey)));       // its images
-    n = sat_add(n, sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256));   // the K/V source directory
-    return n;
+    // the knob-off case: one checkpoint (the deepest) or none
+    return session_save_peak_bytes(deepest ? &deepest : nullptr, deepest ? 1 : 0, live);
 }
 
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
     out.clear();
-    const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-    if (admit && !admit(session_save_peak_bytes(deepest, live), why)) return false;
-    if (deepest) out.push_back(*deepest);
+    const ConversationCheckpoint* keep[kSessionCheckpointsMax];
+    const size_t n = session_checkpoints_select(chain, keep);
+    // the peak counts every checkpoint the save keeps, not just the deepest: they are all copies in the image, and a
+    // stale estimate here is how a save over-commits the host's RAM
+    if (admit && !admit(session_save_peak_bytes(keep, n, live), why)) return false;
+    for (size_t i = 0; i < n; ++i) out.push_back(*keep[i]);
     return true;
 }
 

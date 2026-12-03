@@ -190,10 +190,19 @@ bool session_file_write(const std::string& path, const SavedConversation& meta, 
                         const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
 
 // The checkpoints worth a disk write: the deepest one (the next turn's resume point when the live tail was
-// rewritten).  Earlier checkpoints only serve edits further back and cost ~118 MB each at this geometry.
+// rewritten) and, with STRATA_SESSION_CKPT_EVERY=N, further checkpoints spread at least N tokens apart so a later
+// restore resumes closer to its common prefix.  Earlier checkpoints only serve edits further back and cost ~118 MB
+// each at this geometry, so the list stays capped and the RAM preflight below counts every copy the save keeps.
+// Unset or 0 keeps the deepest alone - the behaviour before the knob, byte for byte.
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain);
 // The same choice without a copy (nullptr for an empty chain).
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain);
+// The full kept set as pointers into `chain`, shallowest first (empty for an empty chain).
+std::vector<const ConversationCheckpoint*> session_checkpoints_spaced(const std::vector<ConversationCheckpoint>& chain);
+// The same selection with no allocation: `out` has room for kSessionCheckpointsMax pointers, the return is the count.
+// The RAM preflight and the reclamation pass must protect exactly this set - never more, never less.
+constexpr size_t kSessionCheckpointsMax = 8;
+size_t session_checkpoints_select(const std::vector<ConversationCheckpoint>& chain, const ConversationCheckpoint** out);
 
 // What a SAVE copies into RAM besides what the engine already holds, for its RAM preflight.
 struct SessionSaveLive {
@@ -201,13 +210,14 @@ struct SessionSaveLive {
     uint64_t tokens = 0, images = 0;
     uint64_t kv_layers = 0;     // K/V sources (owned QSA layers + the draft)
 };
-// The peak, with saturating arithmetic: two copies of the deepest checkpoint (the list handed to the capture and the
+// The peak, with saturating arithmetic: two copies of EVERY kept checkpoint (the list handed to the capture and the
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
-// the 16 MiB write buffer and 1 MiB for the small vectors.
+// the 16 MiB write buffer and 1 MiB for the small vectors.  The single-pointer form is the knob-off case.
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live);
-// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes; only when it
-// agrees is the deepest checkpoint copied into `out`.  On a refusal nothing was allocated, `out` is empty, `chain`
-// and the live state are untouched and no file was opened.  Not a reservation.
+uint64_t session_save_peak_bytes(const ConversationCheckpoint* const* keep, size_t n, const SessionSaveLive& live);
+// The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes over the selected
+// checkpoints; only when it agrees are those checkpoints copied into `out` (shallowest first).  On a refusal nothing
+// was allocated, `out` is empty, `chain` and the live state are untouched and no file was opened.  Not a reservation.
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
@@ -241,6 +251,11 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
+/// Read PART of a session file (#7648, #7656 port): the meta, the checkpoint chosen for \p prompt and the K/V up to
+/// it.  Opt-in under STRATA_SESSION_PARTIAL; the whole-file read below is what runs otherwise.
+bool session_file_read_prefix(const std::string& path, const SessionFileIdentity& id, const std::vector<int32_t>& prompt,
+                              SavedConversation& out, size_t& bytes, std::string& error, const SessionReadLimits& limits);
+
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);

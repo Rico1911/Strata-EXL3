@@ -6918,10 +6918,25 @@ int main(int argc, char** argv) {
                                  "every stage (--draft mtp keeps the pipeline)\n");
         on = on && !o.mtp.empty() && o.spec >= 2 && !batch_blocks_pw && o.peer_device < 0 && !helpers_a && !o.adapt_async &&
              !(o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp");
-        o.pipeline_windows = on ? 2 : 0;
-        if (on)
-            std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
+        // I-RECOVER-GDN: the pipelined-window undo restores ONLY the GDN snapshot range (gdn_snapshot_bytes:
+        // the stage's gdn_state).  A commit additionally appends the QSA indexer rows (verify.cpp: the
+        // native_qsa_indexer_append* calls, with idx_block_pos/idx_dead/idx_pooled beside the tail) and the PLE
+        // hist rows, and an undo brings none of those back - measured (I-GDN determinism matrix): every boot of
+        // this solo lane diverged from an identical boot once the first undo replayed a commit.  Until the undo
+        // covers the full commit footprint the lane must not be enabled silently, so the auto default is OFF.
+        // --pipeline-windows 2 still opts in and an explicit STRATA_PIPELINE_AUTO=1 restores the old behavior.
+        // --batch keeps batch_blocks_pw above: the accepted C6 per-slot lane never runs this path and is not
+        // changed by this gate.
+        const bool pw_forced = ae != nullptr && std::atoi(ae) != 0;
+        o.pipeline_windows = on && pw_forced ? 2 : 0;
+        if (on && pw_forced)
+            std::fprintf(stderr, "strata generate: --pipeline-windows 2 explicitly enabled for a layer split of %zu stages "
                                  "(--pipeline-windows 0 or STRATA_PIPELINE_AUTO=0 turns it off)\n", split_devs.size() + 1);
+        else if (on)
+            std::fprintf(stderr, "strata generate: --pipeline-windows 2 stays off here: the speculative-window undo rolls "
+                                 "back the GDN state only, not the QSA indexer appends or the PLE hist rows, so a solo "
+                                 "pipelined decode drifts after the first undo (--pipeline-windows 2 opts in; "
+                                 "STRATA_PIPELINE_AUTO=1 restores the old auto default; --batch slots keep their per-slot state)\n");
     }
     if (o.pipeline_windows > 0) {
         const bool helpers = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
@@ -21622,7 +21637,7 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            auto parked = conversations.best(ids, req_imgs, want_cvec);
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
             // that slot - its new tokens as rows of the slot's own windows in the pipelined groups, all kept - instead
@@ -21820,9 +21835,18 @@ int main(int argc, char** argv) {
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
+                        // #7648 (#7656 port): STRATA_SESSION_PARTIAL - hand the read this prompt, so it can read only
+                        // the part of the archive a restore at the common prefix needs (a short borrower of a long
+                        // archive reads its prefix, not the whole file).  Unset: the whole-file read, exactly as before.
+                        std::vector<int32_t> partial_prompt;
+                        if (strata::core::session_partial_enabled() && req_imgs.empty()) {
+                            partial_prompt.reserve(ids.size());
+                            for (const auto t : ids) partial_prompt.push_back((int32_t) t);
+                        }
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why,
+                                              partial_prompt.empty() ? nullptr : &partial_prompt))
                             from_ssd = true;
                         else
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
@@ -21839,6 +21863,13 @@ int main(int argc, char** argv) {
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
+                        // #7648 (#7656 port): a PARTIAL read mounts a live state at its own depth (the checkpoint chosen
+                        // for this prompt), and there is no checkpoint of exactly that length to ask the restore for:
+                        // the depth is the image's own.  A read of the whole archive keeps the match's accounting.
+                        if ((int64_t) incoming->live.ids.size() < (int64_t) sp_tokens) {
+                            taken.tokens = (int64_t) incoming->live.ids.size();
+                            taken.live = true;
+                        }
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", sp_tokens, why.c_str());
@@ -21847,6 +21878,24 @@ int main(int argc, char** argv) {
             }
             bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
+            // #7648 (#7657 port): a live-state match (a fork, a sibling) lands at an arbitrary depth with no checkpoint
+            // of its own, and the borrow below mounts by exact checkpoint length: borrowing at that depth asked for a
+            // checkpoint that does not exist and ended the engine ("ERR restoring a conversation checkpoint failed").
+            // With nothing deeper than what the session already holds to mount, prefill plainly instead - the entry
+            // still stays parked, because a <90% live match is a borrower, never a take.
+            if (borrow && parked.live) {
+                const auto fork = parked;
+                parked = conversations.borrow_mount(fork, ids, req_imgs, std::max(resume, slot_tokens));
+                if (parked.tokens == 0) {
+                    std::fprintf(stderr, "strata serve: conversation cache: a live match of %lld tokens has no checkpoint "
+                                 "deeper than %lld to mount; prefilling plainly, the entry stays parked\n",
+                                 (long long) fork.tokens, (long long) std::max(resume, slot_tokens));
+                    borrow = false;
+                } else {
+                    // The later guarded fallback may take the donor; use the actual checkpoint depth there too.
+                    taken = parked;
+                }
+            }
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
@@ -22209,8 +22258,19 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                // #7648 (#7699 port): the donor can be dropped between the check above and this line - the outgoing
+                // conversation's park drops the copies this request supersedes (drop_superseded), and only one of that
+                // park's paths guards this one (borrow && !keep_branch && park_worth).  That first check already treats
+                // a donor that is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second
+                // decision point now agrees with it - it used to ask the restore of a nullptr donor, which ended the
+                // engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -22233,6 +22293,7 @@ int main(int argc, char** argv) {
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
             }
             if (incoming) {
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
@@ -24187,6 +24248,18 @@ int main(int argc, char** argv) {
                            cudaEventRecord(sn.ev[q], sn.side) == cudaSuccess &&
                            (cudaStreamQuery(sn.side), true);
                 };
+                // The snapshot's write gate: the capture above reads the stage's GDN state on its side stream
+                // beside the window it precedes (the window writes no state: no self-commit).  A commit DOES
+                // rewrite that state, so the stage's stream waits for the window's capture event before its
+                // commit - zero cost once the capture landed, the same gate the B dispatch runs before the
+                // commit it snapshots for.  Without it a commit racing its own capture leaves the buffer half
+                // pre- and half post-state, and the undo of a wrong speculative window restores those bytes.
+                auto pl_snap_wait = [&](int st, int seq) -> bool {
+                    if (!pl_snap_overlap) return true;
+                    PlSnap& sn = pl_snaps[(size_t) st];
+                    const strata::core::OnDevice on(sn.dev);
+                    return cudaStreamWaitEvent(pl_stream[(size_t) st], sn.ev[seq & 1], 0) == cudaSuccess;
+                };
                 PW A, B, D;              // A: the oldest window not verified; B: the next; D: a wrong speculative window
                 bool doomed = false;     // D still runs: when it finishes, stage 0 goes back to undo_w's real commit
                 PW undo_w;
@@ -24477,6 +24550,10 @@ int main(int argc, char** argv) {
                             PlSnap& sn = pl_snaps[(size_t) st];
                             {
                                 const strata::core::OnDevice on(sn.dev);
+                                // join before undo publishes: one wait gates the restore AND the replayed commit below
+                                // (both run after it on this stage's stream) behind the window's own capture - the
+                                // capture still fills the buffer this restore reads; zero cost once it landed
+                                if (!pl_snap_wait(st, undo_w.seq)) return die("the GDN snapshot wait failed");
                                 if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
                                                     cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess)
                                     return die("restoring the GDN snapshot failed");
@@ -24816,15 +24893,21 @@ int main(int argc, char** argv) {
                         early_used = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
                         // after it)
-                        for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                        for (int st = 0; st < pl_nf; ++st)   // (behind the window's snapshot capture, pl_snap_wait)
+                            if ((A.com & (1u << st)) == 0) {
+                                if (!pl_snap_wait(st, A.seq)) return die("the GDN snapshot wait failed");
+                                if (!VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                            }
                         A = B;
                         B = nB;
                     } else {
                         // the front stages B never ran on take A's real commit now; those it did run on are undone
                         // (snapshot restored, the commit replayed) once it has stopped
-                        for (int st = 0; st < pl_nf; ++st)
-                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                        for (int st = 0; st < pl_nf; ++st)   // (behind the window's snapshot capture, pl_snap_wait)
+                            if ((A.com & (1u << st)) == 0) {
+                                if (!pl_snap_wait(st, A.seq)) return die("the GDN snapshot wait failed");
+                                if (!VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                            }
                         if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
                             doomed = true;
                             D = B;

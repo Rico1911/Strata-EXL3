@@ -108,6 +108,58 @@ int main() {
         CHECK(round_trip(victim));
         VirtualFree(victim, 0, MEM_RELEASE);
     }
+
+    // 3. pin by need (#7724): an alias-rejected range costs only itself, not every later range.  Find the alias the
+    //    runtime gives range 1, plant a block in it and rebuild: claim_alias rejects range 1 although the driver did
+    //    NOT refuse pinning, so the loop must go on.  Unregistering the rejected range hands its alias to range 2 and
+    //    every later range would take the same rejection, so range 1 stays registered until range 2 has registered -
+    //    range 2 then gets an alias past it - and range 1 is in no pin_ranges entry either way.  Expected here: 2 of
+    //    the 3 ranges registered, the note counts the alias rejection and does not blame the driver, and a copy
+    //    through the planted block reaches the device and comes back.  Before #7724 the rejection stopped the loop at
+    //    range 1 ("the driver refused the next one") and range 2 stayed unregistered.
+    {
+        const uint64_t rg = 32ull << 20;
+        const std::vector<std::pair<uint64_t, uint64_t>> need{{0, rg}, {rg, rg}, {2 * rg, rg}};
+        void* second_alias = nullptr;
+        {
+            PinnedArena probe(3 * rg, PinnedArena::ByNeed{}, need);
+            CHECK(probe.valid());
+            CHECK(probe.registered_slices == 3);   // nothing in the way: every range registers
+            second_alias = alias_of((uint8_t*) probe.base + rg);
+        }
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        // INSIDE range 1's alias only: start at the next granule (an alias need not be granule-aligned, and starting
+        // below second_alias could reach into range 0's alias and reject that one too)
+        void* at = (void*) (((uint64_t) second_alias + si.dwAllocationGranularity - 1) &
+                            ~(uint64_t) (si.dwAllocationGranularity - 1));
+        uint8_t* plant = second_alias != nullptr ?
+            (uint8_t*) VirtualAlloc(at, 1u << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : nullptr;
+        if (plant == nullptr) {
+            std::printf("pinned_alias_test: note: no by-need alias to plant in; the rejection was not exercised\n");
+        } else {
+            PinnedArena c(3 * rg, PinnedArena::ByNeed{}, need);
+            CHECK(c.valid());
+            if (c.registered_bytes == 3 * rg)
+                std::printf("pinned_alias_test: note: the runtime chose another alias this time; the by-need rejection was not exercised\n");
+            else {
+                CHECK(c.registered_slices >= 2);                       // the loop went on past the rejected range
+                CHECK(c.registered_bytes < 3 * rg);                    // and never used the rejected bytes
+                bool zero = false, two = false;
+                for (const auto& r : c.pin_ranges) { if (r.first == 0) zero = true; if (r.first == 2 * rg) two = true; }
+                CHECK(zero && two);   // ranges 0 and 2 registered; the rejected range is in no pin_ranges entry
+                CHECK(c.note.find("left out by the #3431 alias check") != std::string::npos);
+                CHECK(c.note.find("the driver refused") == std::string::npos);
+                for (const auto& r : c.pin_ranges) {   // no registered range may alias the planted block
+                    uint8_t* al = (uint8_t*) alias_of((uint8_t*) c.base + r.first);
+                    if (al != nullptr && al != (uint8_t*) c.base + r.first)
+                        CHECK(!(al <= plant && plant < al + r.second));
+                }
+                CHECK(round_trip(plant));
+            }
+            VirtualFree(plant, 0, MEM_RELEASE);
+        }
+    }
     std::printf(g_fail == 0 ? "pinned_alias_test: OK\n" : "pinned_alias_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 #endif

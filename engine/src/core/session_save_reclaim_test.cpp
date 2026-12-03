@@ -106,6 +106,50 @@ int main() {
               && out.empty() && why == "low RAM", "still refused before copying when reclamation is insufficient");
     }
     {
+        // STRATA_SESSION_CKPT_EVERY: reclamation protects the WHOLE selected set, not only the deepest, and its
+        // admission counts every protected checkpoint exactly once (an over-count evicts caches this save does not need).
+        // Depths 100/300/500 at every=250: the deepest (500) plus 100 (400 apart); 300 is only 200 from 500 and loses.
+#ifdef _WIN32
+        _putenv_s("STRATA_SESSION_CKPT_EVERY", "250");
+#else
+        setenv("STRATA_SESSION_CKPT_EVERY", "250", 1);
+#endif
+        std::vector<ConversationCheckpoint> chain{checkpoint(100), checkpoint(300), checkpoint(500)};
+        const auto* storage_shallow = chain[0].gdn.data();
+        const auto* storage_deep = chain[2].gdn.data();
+        const uint64_t need_exact = session_save_peak_bytes(nullptr, live) +
+                                    2 * (uint64_t) chain[0].bytes() + 2 * (uint64_t) chain[2].bytes();
+        ConversationCache cache(1u << 20, 10); park(cache, 10); park(cache, 20);
+        deny_alloc = true;   // the spaced selection inside reclamation must allocate nothing either
+        auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });
+        deny_alloc = false;
+        check(chain.size() == 2 && chain[0].ids.size() == 100 && chain[1].ids.size() == 500,
+              "spaced: both selected checkpoints survive reclamation");
+        check(chain[0].gdn.data() == storage_shallow && chain[1].gdn.data() == storage_deep,
+              "spaced: survivors keep their storage (no move, no copy)");
+        check(r.checkpoints == 1 && r.parked == 2, "spaced: unselected checkpoint goes last, pins stay parked");
+        auto kept = session_checkpoints_to_save(chain);
+        check(kept.size() == 2 && kept[0].ids.size() == 100 && kept[1].ids.size() == 500,
+              "spaced: reclaim does not change the file's selection");
+        // With exactly the exact peak available: nothing is evicted (an over-counting admission would evict here).
+        std::vector<ConversationCheckpoint> rich{checkpoint(100), checkpoint(300), checkpoint(500)};
+        ConversationCache cache2(1u << 20, 10); park(cache2, 10);
+        const auto bytes2 = cache2.bytes();
+        auto r2 = session_save_reclaim(rich, cache2, live, floor, [&] { return std::optional<uint64_t>(need_exact + floor); });
+        check(r2.bytes == 0 && r2.checkpoints == 0 && r2.parked == 0 && cache2.bytes() == bytes2 && rich.size() == 3,
+              "spaced: the exact peak admits without eviction");
+        // The save after a full reclaim still writes the same selection as the save before it.
+        std::vector<ConversationCheckpoint> out; std::string why;
+        check(session_save_checkpoints(chain, live, [](uint64_t, std::string&) { return true; }, out, why) &&
+              out.size() == 2 && out[0].ids.size() == 100 && out[1].ids.size() == 500,
+              "spaced: the save keeps the same spaced set after reclamation");
+#ifdef _WIN32
+        _putenv_s("STRATA_SESSION_CKPT_EVERY", "");
+#else
+        unsetenv("STRATA_SESSION_CKPT_EVERY");
+#endif
+    }
+    {
         std::vector<ConversationCheckpoint> chain;
         ConversationCache cache(0, 0);
         auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });

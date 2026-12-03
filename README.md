@@ -32,6 +32,10 @@ A separate creative SVG task asked for a capybara balancing on a unicycle while 
 - Measure decode, prefill, peak RAM/VRAM, PCIe traffic, concurrency and correctness separately.
 - Prefer small verified improvements, independent code review, and before/after measurements.
 
+## v0.2.3 - session and state correctness
+
+Safer solo speculative-window defaults, snapshot ordering, terminal MTP cache maintenance, Windows HIP pinning and cache-fork handling. Spaced checkpoints (STRATA_SESSION_CKPT_EVERY) and partial session reads (STRATA_SESSION_PARTIAL=1) are opt-in. See [CHANGELOG](CHANGELOG.md) for limitations; no end-to-end speedup or native binary certification is claimed.
+
 ## v0.2.2 - scoped source improvements
 
 Host NG6/PLE decode is bit-exact on the tested domain with an oracle fallback; redundant RDNA4 prefill staging is removed. Opt-in marginal MTP admission was measured only in a C6 lab configuration. See [CHANGELOG](CHANGELOG.md) for precise component measurements, the near-tie quality caveat and release limits. No native binary or combined-runtime certification.

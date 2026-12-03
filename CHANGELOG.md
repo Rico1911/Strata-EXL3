@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.3 - 2026-12-03 - session and state correctness (source only)
+
+### Fixes
+- Gate solo speculative pipeline windows off by default: their undo does not restore all QSA and PLE state. Explicit opt-in remains experimental; batch per-slot execution is unchanged.
+- Synchronize GDN snapshot capture before commit/undo and keep terminal MTP draft cells current.
+- Continue Windows HIP pin-by-need past alias-rejected ranges without using those ranges; retain driver-refusal handling.
+- Handle vanished cache donors as misses and use only a mountable checkpoint for live-fork borrowing.
+
+### Features
+- Opt-in STRATA_SESSION_CKPT_EVERY retains spaced checkpoints (maximum eight), with exact RAM admission and allocation-free selection.
+- Opt-in STRATA_SESSION_PARTIAL=1 reads session-file prefixes and enables live-fork matching; full-file fallback retained.
+
+### Improvements
+- Model-free regression coverage for checkpoint spacing, reclaim, partial reads and fork matching. Local fork regression: 28/28 checks passed before the final source packaging.
+
+### Limitations
+- Host-persistence and component evidence only; no native combined-runtime certification or end-to-end speed claim. Partial reads and spaced checkpoints remain opt-in. Partial reads are text-only, retain regular-file and single-link checks and validate header/end marker but do not verify the full-payload checksum; use the default whole-file reader for full integrity verification. The solo pipeline full-footprint undo and warm/cold restore parity remain open. No natural pin alias rejection in four native lab boots; deterministic component evidence only. No binaries or model weights.
+
 ## v0.2.2 - 2026-12-03 - scoped inference improvements (source only)
 
 ### Fixes
