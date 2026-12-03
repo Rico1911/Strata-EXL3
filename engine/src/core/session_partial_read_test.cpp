@@ -3,7 +3,7 @@
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no device, no model.
 //
 // Ported from Strata PR #7656, head b1ce2a4c8bb2f28b24c9c206f57948e046f9e0a4 (MIT,
-// references/port-seeds/strata-7656/session_partial_read_test.cpp); checks 1)-4) and their helpers are the upstream
+// Niko1221/Strata); checks 1)-4) and their helpers are the upstream
 // test verbatim.  The local adaptations (I-PORT-NVME): the section 5) checks the engine's own SessionReadLimits that
 // the whole-file reader enforces and the partial reader must enforce too (layer_range, max_tokens, max_state_bytes,
 // max_kv_bytes, max_file_bytes), since this port added them (see conversation_partial.inc).
@@ -251,6 +251,18 @@ int main() {
         l.geometry = full.geometry;   // the runtime's own geometry: accepted, like the whole-file read
         check(session_file_read_prefix(f1.string(), id, prompt, part, part_bytes, error, l),
               "the runtime's own geometry is accepted");
+    }
+
+    // Image-bearing archives must use the whole-file reader.
+    {
+        const fs::path f3 = dir / "images.session";
+        auto image = sample({1500});
+        image.live.imgs.push_back({100, 123});
+        size_t bytes = 0;
+        check(session_file_write(f3.string(), image, id, bytes, error), "write image-bearing session");
+        SavedConversation part;
+        check(!session_file_read_prefix(f3.string(), id, prompt_prefix(1600), part, bytes, error, {}) &&
+                  error.find("text-only") != std::string::npos, "partial read refuses image-bearing state");
     }
 
     std::printf("session_partial_read_test: %d checks\n", checks);

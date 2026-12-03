@@ -1,7 +1,7 @@
 // The standard headers are at the top of conversation_file.cpp (this file is included inside namespace strata::core).
 //
 // Ported from Strata PR #7656, head b1ce2a4c8bb2f28b24c9c206f57948e046f9e0a4 (MIT,
-// references/port-seeds/strata-7656/conversation_partial.inc), into the exclusive lane at base f0dd19404b (I-PORT-NVME).
+// Niko1221/Strata).
 // Local adaptations, all in the refusing direction (a file the engine's whole-file reader would not parse is refused
 // here too; nothing accepts more bytes or allocates more memory than the whole-file read would):
 //  - the switch check shares one env reader with the cache's fork matching (conversation_fork_matches_enabled,
@@ -258,6 +258,7 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
 
     CkRef live_ref;
     if (!walk_ck(w, live_ref, error)) return fail(error);
+    if (live_ref.imgs_len != 0) return fail("session file: partial read requires text-only state");
     if (live_ref.ids_len > limits.max_tokens || live_ref.imgs_len > limits.max_tokens)
         return fail("session file: token or image count exceeds this engine's limit");
     const int64_t live_tokens = (int64_t) live_ref.ids_len;
@@ -269,6 +270,7 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
         cks.resize((size_t) n);
         for (auto& c : cks) {
             if (!walk_ck(w, c, error)) return fail(error);
+            if (c.imgs_len != 0) return fail("session file: partial read requires text-only state");
             if (c.ids_len > limits.max_tokens || c.imgs_len > limits.max_tokens)
                 return fail("session file: token or image count exceeds this engine's limit");
         }
@@ -322,7 +324,9 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
         const KvLayer& l = layers[li];
         const uint64_t cells_full = (uint64_t) (l.cells > 0 ? l.cells : 0);
         const uint64_t pg = (uint64_t) (l.page_size > 0 ? l.page_size : 1);
-        const uint64_t cP = (uint64_t) ((P + (int64_t) pg - 1) / (int64_t) pg * (int64_t) pg);
+        if (P <= 0 || (uint64_t) P > (uint64_t) INT64_MAX - (pg - 1)) return false;
+        const uint64_t cP = ((uint64_t) P + pg - 1) / pg * pg;
+        if (l.idx_dim < 0 || (uint64_t) l.idx_dim > UINT64_MAX / 4) return false;
         for (int p = 0; p < 5; ++p) sizes[p] = 0;
         if (cells_full)
             for (int p = 0; p < 4; ++p) {
@@ -362,7 +366,7 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
     out.live.ids.resize((size_t) P);
     if (P && !rd.at(chosen.ids_off, out.live.ids.data(), (size_t) P * 4))
         return fail("session file: checkpoint ids read error: " + rd.err, SessionError::io);
-    // pictures do not take part in the mount decision (the request side checks them again); left empty here
+    // Text-only: image-bearing archives were refused before the mount decision.
     std::vector<uint8_t>* state[5] = {&out.live.gdn, &out.live.ple, &out.live.tails, &out.live.dead, &out.live.block_pos};
     for (int p = 0; p < 5; ++p) {
         const uint64_t n = chosen.state_len[p];

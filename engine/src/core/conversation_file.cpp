@@ -1242,7 +1242,6 @@ size_t session_checkpoints_select(const std::vector<ConversationCheckpoint>& cha
         out[j] = key;
     }
     return n;
-    return n;
 }
 
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {

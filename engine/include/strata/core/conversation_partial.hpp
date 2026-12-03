@@ -10,8 +10,8 @@
 // This module is read-only and opt-in: STRATA_SESSION_PARTIAL=1 enables it, unset keeps the whole-file read and the
 // "no checkpoint of this file is a prefix" refusal, byte for byte.
 //
-// Ported from Strata PR #7656, head b1ce2a4c8bb2f28b24c9c206f57948e046f9e0a4 (MIT, references/port-seeds/strata-7656),
-// into the exclusive lane at base f0dd19404b (I-PORT-NVME).  The same switch also gates the cache's fork matching
+// Ported from Strata PR #7656, head b1ce2a4c8bb2f28b24c9c206f57948e046f9e0a4 (MIT).
+// The same switch also gates the cache's fork matching
 // (conversation_fork_matches_enabled, #7657): unset keeps every pre-port rule byte for byte.
 
 #include <cstdint>

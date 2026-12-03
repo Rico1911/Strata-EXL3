@@ -5,7 +5,7 @@
 // the prompt - the guard that keeps a borrow from asking for a checkpoint that is not there.  Header-only; no device.
 //
 // Ported from Strata PR #7657, head d3ea6c577c7668d12b92d3ba10270342900030af (MIT,
-// references/port-seeds/strata-7657/conversation_fork_test.cpp).  Local adaptation (I-PORT-NVME): this lane gates the
+// Niko1221/Strata). Local adaptation: the port gates the
 // fork match on STRATA_SESSION_PARTIAL (see conversation_cache.hpp) while the parked-restore-vs-full-reread parity
 // item stays open (I-MEMORY/I-CHECKPOINT), so phase 0) first proves the default-off rules are exactly the pre-port
 // ones, then sets the switch and runs the upstream checks unchanged.

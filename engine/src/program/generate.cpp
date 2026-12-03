@@ -6930,7 +6930,7 @@ int main(int argc, char** argv) {
         const bool pw_forced = ae != nullptr && std::atoi(ae) != 0;
         o.pipeline_windows = on && pw_forced ? 2 : 0;
         if (on && pw_forced)
-            std::fprintf(stderr, "strata generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
+            std::fprintf(stderr, "strata generate: --pipeline-windows 2 explicitly enabled for a layer split of %zu stages "
                                  "(--pipeline-windows 0 or STRATA_PIPELINE_AUTO=0 turns it off)\n", split_devs.size() + 1);
         else if (on)
             std::fprintf(stderr, "strata generate: --pipeline-windows 2 stays off here: the speculative-window undo rolls "
@@ -21839,7 +21839,7 @@ int main(int argc, char** argv) {
                         // the part of the archive a restore at the common prefix needs (a short borrower of a long
                         // archive reads its prefix, not the whole file).  Unset: the whole-file read, exactly as before.
                         std::vector<int32_t> partial_prompt;
-                        if (strata::core::session_partial_enabled()) {
+                        if (strata::core::session_partial_enabled() && req_imgs.empty()) {
                             partial_prompt.reserve(ids.size());
                             for (const auto t : ids) partial_prompt.push_back((int32_t) t);
                         }
