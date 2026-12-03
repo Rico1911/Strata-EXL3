@@ -16,7 +16,7 @@
 - Model-free regression coverage for checkpoint spacing, reclaim, partial reads and fork matching. Local fork regression: 28/28 checks passed before the final source packaging.
 
 ### Limitations
-- Host-persistence and component evidence only; no native combined-runtime certification or end-to-end speed claim. Partial reads and spaced checkpoints remain opt-in. Partial reads are text-only, check the header but do not verify the full-payload checksum; use the default whole-file reader for full integrity verification. The solo pipeline full-footprint undo and warm/cold restore parity remain open. No natural pin alias rejection in four native lab boots; deterministic component evidence only. No binaries or model weights.
+- Host-persistence and component evidence only; no native combined-runtime certification or end-to-end speed claim. Partial reads and spaced checkpoints remain opt-in. Partial reads are text-only, retain regular-file and single-link checks and validate header/end marker but do not verify the full-payload checksum; use the default whole-file reader for full integrity verification. The solo pipeline full-footprint undo and warm/cold restore parity remain open. No natural pin alias rejection in four native lab boots; deterministic component evidence only. No binaries or model weights.
 
 ## v0.2.2 - 2026-12-03 - scoped inference improvements (source only)
 

@@ -79,24 +79,17 @@ PartialPick session_partial_pick(const std::vector<std::vector<int32_t>>& ck_ids
 namespace {
 
 struct Rd {
-    std::ifstream f;
+    RawFile f;
     uint64_t size = 0;
     std::string err;
     bool open(const std::string& path) {
-        f.open(path, std::ios::binary);
-        if (!f) { err = "cannot open " + path; return false; }
-        f.seekg(0, std::ios::end);
-        const std::streamoff end = f.tellg();
-        if (end < 0) { err = "cannot size " + path; return false; }
-        size = (uint64_t) end;
+        // Use the full reader's no-follow, regular-file, single-link checks on the actual handle.
+        if (!f.open_session(path, size, true)) { err = f.error(); return false; }
         return true;
     }
     bool at(uint64_t off, void* p, size_t n) {
         if (off > size || n > size - off) { err = "read past the end"; return false; }
-        f.clear();
-        f.seekg((std::streamoff) off, std::ios::beg);
-        if (n) f.read((char*) p, (std::streamsize) n);
-        if (!f) { err = "read error"; return false; }
+        if (n && !f.read_at(off, static_cast<uint8_t*>(p), n)) { err = f.error(); return false; }
         return true;
     }
 };
@@ -157,8 +150,13 @@ bool parse_v1_header(Rd& rd, const SessionFileIdentity& id, V1Header& h, std::st
         error = "session file: saved with another engine configuration (config fingerprint differs)";
         return false;
     }
-    if (h.payload > rd.size || rd.size - kV1Header != h.payload + 16) {
+    if (rd.size < kV1Header + kTrailer || rd.size - kV1Header - kTrailer != h.payload) {
         error = "session file: size " + std::to_string(rd.size) + " does not match the header";
+        return false;
+    }
+    char end[8];
+    if (!rd.at(rd.size - sizeof(end), end, sizeof(end)) || std::memcmp(end, kEnd, sizeof(end)) != 0) {
+        error = "session file: bad end marker";
         return false;
     }
     return true;
@@ -232,9 +230,10 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
     if (!rd.open(path)) return fail("session file: " + rd.err, SessionError::io);
     if (rd.size < kV1Header + 16)
         return fail("session file: size " + std::to_string(rd.size) + " is below the minimum");
-    if (rd.size > limits.max_file_bytes)
+    const uint64_t max_size = session_read_max_file_bytes(limits);
+    if (rd.size > max_size || rd.size > (uint64_t) std::numeric_limits<size_t>::max())
         return fail("session file: size " + std::to_string(rd.size) + " exceeds this engine's limit" +
-                    (limits.max_file_bytes == UINT64_MAX ? std::string() : " of " + std::to_string(limits.max_file_bytes)));
+                    (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size)));
     V1Header h;
     if (!parse_v1_header(rd, id, h, error)) return fail(error);
 
@@ -290,6 +289,15 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
             if (!w.buf(l.part_off[p], l.part_len[p])) return fail("session file: K/V part truncated");
     }
 
+    if (w.off != rd.size - kTrailer) return fail("session file: payload size mismatch");
+    uint64_t id_bytes = sat_mul(live_ref.ids_len, sizeof(int32_t));
+    for (const auto& c : cks) id_bytes = sat_add(id_bytes, sat_mul(c.ids_len, sizeof(int32_t)));
+    const uint64_t meta_bytes = sat_add(id_bytes, uint64_t(1) << 20);
+    if (fits) {
+        std::string why;
+        if (!fits(meta_bytes, why)) return fail("session file: " + why, SessionError::storage);
+    }
+
     // The live state takes part in the pick: its ids are the archive's longest "checkpoint".
     std::vector<std::vector<int32_t>> ck_ids;
     ck_ids.reserve(cks.size() + 1);
@@ -318,8 +326,8 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
     const int64_t P = pick.depth;
 
     // the image's bytes before anything is allocated: the checkpoint's fields plus the truncated K/V
-    uint64_t planned = (uint64_t) P * 4;
-    for (int p = 0; p < 5; ++p) planned += chosen.state_len[p];
+    uint64_t planned = sat_add(meta_bytes, sat_mul((uint64_t) P, sizeof(int32_t)));
+    for (int p = 0; p < 5; ++p) planned = sat_add(planned, chosen.state_len[p]);
     auto part_sizes = [&](size_t li, uint64_t (&sizes)[5]) -> bool {
         const KvLayer& l = layers[li];
         const uint64_t cells_full = (uint64_t) (l.cells > 0 ? l.cells : 0);
@@ -348,7 +356,7 @@ bool session_partial_read_prefix_v1(const std::string& path, const SessionFileId
     for (size_t li = 0; li < layers.size(); ++li) {
         uint64_t sizes[5];
         if (!part_sizes(li, sizes)) return fail("session file: K/V prefix size overflow");
-        for (uint64_t n : sizes) planned += n;
+        for (uint64_t n : sizes) planned = sat_add(planned, n);
         for (int p = 0; p < 5; ++p)
             if (sizes[p] > layers[li].part_len[p]) return fail("session file: K/V prefix exceeds its part");
         if (li < limits.max_kv_bytes.size())

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -263,6 +264,33 @@ int main() {
         SavedConversation part;
         check(!session_file_read_prefix(f3.string(), id, prompt_prefix(1600), part, bytes, error, {}) &&
                   error.find("text-only") != std::string::npos, "partial read refuses image-bearing state");
+    }
+
+    // The partial reader must retain full-reader file ownership checks.
+    {
+        const fs::path hard = dir / "hard.session";
+        fs::create_hard_link(f1, hard);
+        SavedConversation part;
+        size_t bytes = 0;
+        check(!session_file_read_prefix(hard.string(), id, prompt_prefix(1600), part, bytes, error, {}) &&
+                  error.find("hard link") != std::string::npos, "partial read refuses hard links");
+        fs::remove(hard);
+#ifndef _WIN32
+        const fs::path sym = dir / "sym.session";
+        fs::create_symlink(f1, sym);
+        check(!session_file_read_prefix(sym.string(), id, prompt_prefix(1600), part, bytes, error, {}),
+              "partial read refuses symbolic links");
+        fs::remove(sym);
+#endif
+        const fs::path broken = dir / "broken.session";
+        fs::copy_file(f1, broken);
+        {
+            std::fstream f(broken, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(-1, std::ios::end);
+            f.put(0);
+        }
+        check(!session_file_read_prefix(broken.string(), id, prompt_prefix(1600), part, bytes, error, {}) &&
+                  error.find("end marker") != std::string::npos, "partial read refuses bad end marker");
     }
 
     std::printf("session_partial_read_test: %d checks\n", checks);
