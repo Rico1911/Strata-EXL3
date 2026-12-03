@@ -329,8 +329,16 @@ struct PleTable::Impl {
             for (size_t h = 1; h < head_offsets.size(); ++h)
                 if (row_index >= head_offsets[h]) head = (int) h;
             const float* bias = head_bias.empty() ? nullptr : head_bias.data() + (size_t) head * ng_dim;
-            strata::kernels::cpu::exl3_ngram_decode_row((const uint16_t*) row, ng_K, mul1_lut.data(),
-                                                        (int) ng_dim, bias, out160);
+            // The D-CPU-02/03 host NG6 decode hoist (I-CPU-PLE candidate, bit-identical to the oracle
+            // below: kernel proof, 107776-case MSVC parity grid, matched native boots), so it is the
+            // default decode on the supported domain; STRATA_PLE_DECODE_HOIST=0 forces the oracle for
+            // debugging and the kernel itself delegates to it outside the proof domain.
+            if (hoist_on())
+                strata::kernels::cpu::exl3_ngram_decode_row_hoist((const uint16_t*) row, ng_K, mul1_lut.data(),
+                                                                  (int) ng_dim, bias, out160);
+            else
+                strata::kernels::cpu::exl3_ngram_decode_row((const uint16_t*) row, ng_K, mul1_lut.data(),
+                                                            (int) ng_dim, bias, out160);
             ple_sanitize_row(out160);
             return;
         }
@@ -344,6 +352,12 @@ struct PleTable::Impl {
     mutable int check_reports = 0;
     static bool check_on() {
         static const bool on = [] { const char* v = std::getenv("STRATA_PLE_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
+        return on;
+    }
+    // Host NG6 decode hoist (D-CPU-02/03, I-CPU-PLE measured bit-identical) is the accepted default;
+    // STRATA_PLE_DECODE_HOIST=0 is the explicit debug override back to the scalar oracle.
+    static bool hoist_on() {
+        static const bool on = [] { const char* v = std::getenv("STRATA_PLE_DECODE_HOIST"); return v == nullptr || std::atoi(v) != 0; }();
         return on;
     }
     /// One decoded row (`out160`, from `raw`): when a value is not finite or beyond 1e5 (a real PLE value is orders smaller; the

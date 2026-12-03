@@ -25,6 +25,10 @@ This is an experimental integration, not a newly invented EXL3 format. Please pr
 
 The reference list describes research and provenance, not a claim that every optimization or implementation is incorporated. Review the license and notice at the exact revision before porting code. Keep copyright headers intact, add component-level licensing where required, and include origin URL, revision and changes in each adaptation. Original Strata third-party notices remain in their respective directories. Additional license copies and notices are in [licenses/](licenses/).
 
+## v0.2.2 mechanism provenance
+
+The host PLE decoder hoist is an original arithmetic refactor of this engine's MIT scalar decoder. The RDNA4 fragment guard is an original local adaptation of the live-row mechanism in [ExLlamaV3 #627](https://github.com/turboderp-org/exllamav3/pull/627) (MIT, reviewed revision c941019f). Marginal MTP admission is original local C++ informed by per-slot attribution in llama.cpp (MIT, b37e07286976fc9e6569), cost pricing in vLLM (Apache-2.0, 28d3d4923bd9dbd579dd), and adaptive probe/EMA ideas in SGLang (Apache-2.0, 3001be726d8090a4d499). No third-party code text was copied for these three changes; existing notices are retained.
+
 ## Explicit Apache-2.0 attribution
 
 The independent oracle in `engine/tests/exl3_ref/` is vendored from Radiance (Apache-2.0) and adapted for the local parity tests. Its code remains Apache-2.0; the license and NOTICE are under `licenses/Radiance/`. The original ExLlamaV3 MIT notice is also retained. Crucible reference notices are retained in `licenses/Crucible/` for relevant derived portions. Do not redistribute models under the repository's software license.

@@ -32,6 +32,10 @@ A separate creative SVG task asked for a capybara balancing on a unicycle while 
 - Measure decode, prefill, peak RAM/VRAM, PCIe traffic, concurrency and correctness separately.
 - Prefer small verified improvements, independent code review, and before/after measurements.
 
+## v0.2.2 - scoped source improvements
+
+Host NG6/PLE decode is bit-exact on the tested domain with an oracle fallback; redundant RDNA4 prefill staging is removed. Opt-in marginal MTP admission was measured only in a C6 lab configuration. See [CHANGELOG](CHANGELOG.md) for precise component measurements, the near-tie quality caveat and release limits. No native binary or combined-runtime certification.
+
 ## v0.2.1 - experimental mixed-GPU source release
 
 Hybrid layer split plus stage-local expert parallelism now has measured C6 and fresh 32K-128K prefill lab evidence. The two R9700s and CUDA worker compute actual expert work; each routed pair has one designated owner (GPU or host complement). The hybrid mode remains opt-in. Keep STRATA_SPLIT_EP_COLD_INPLACE and STRATA_HETERO_OVERLAP disabled; do not set STRATA_HETERO_STAGED=0. These experimental paths have shown faults or incorrect logits in the lab. Shared mappings are for cooperating local processes, not a security boundary.
